@@ -1,6 +1,6 @@
 [project]
 name = "iris"
-version = "3.43.0"
+version = "3.44.0"
 description = "工作知识助手 — 个人知识库与飞书团队知识库集成"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -71,6 +71,7 @@ asr = [
 # 入口指向 src 内模块（editable .pth 只加 src/）：任意 cwd 均可运行，
 # scripts.run_cli:main 的旧入口依赖 scripts/ 在 sys.path，重装后失效（v3.27.0 修复）
 iris = "iris.app._cli_main:main"
+iris-observer = "iris.broadcast_tracking.server:main"
 
 [build-system]
 requires = ["setuptools>=64"]
@@ -79,6 +80,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"iris.broadcast_tracking" = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

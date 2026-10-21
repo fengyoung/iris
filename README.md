@@ -1,4 +1,4 @@
-# Iris 3.43.0
+# Iris 3.44.0
 
 > 主动情报体系（决策 / 备会 / 信号 / OKR 证据）设计见 [设计文档](docs/intelligence-upgrade-design.md)，用法见 [使用说明](docs/intelligence-upgrade-usage.md)；
 > 谁是卧底 Web 使用方法与恢复边界见 [Web 使用说明](docs/undercover-web-ui.md)，历史验收证据见 [验收记录](docs/undercover-beta-acceptance-20260917.md)；
@@ -8,7 +8,15 @@
 
 ## 最新动态
 
-**v3.43.0 (2026-10-19)** - 记忆置顶：长期规则免于自动老化：
+**v3.44.0 (2026-10-21)** - 项目观察助手：群播报 → 证据 → 事实核验 → 观察事项：
+
+- **独立本机页面**：`iris-observer --project-root /绝对路径/iris3 --port 7864`，支持项目创建、群搜索与来源预览、JSON 方案校验/保存/发布、任务执行、证据查看和事项跟踪；操作与配置见 [观察助手指南](docs/broadcast-observer.md)。已保留入口与 HTML/CSS/JavaScript 静态资源打包配置。
+- **可追溯分析**：文本/图片结构化提取、版本化校正、阈值/变化/趋势/缺报规则，复用 SOURCE/WIKI 与模型路由；持久化任务、预算保护、通知幂等及备份恢复支撑运行。调度与真实通知能力 flags 已实现且默认关闭，本次从未开启真实发送或调度。
+- **真实浏览器与试点回放**：Chrome CDP 完成项目 → 搜索 → 来源 → 保存/校验/发布 → 刷新校验，390px 无横滚；22 份试点播报的 counts / 21 份 adj / 17 份 weekly 闭合，最终周 +0.4267904pp（performance +1.5388856pp、mix −1.1120952pp）。
+- **最终质量结果**：全库 4,389 passed、覆盖率 75.54%、零 warnings；mypy 245 文件 0 错误，Ruff、AST、SPDX SBOM、13 个关键模块覆盖率门禁通过。**依赖审计未通过**：OSV 返回共享 Miniforge 环境 23 包、167 项漏洞，未自动修改依赖；真实 7–14 天 shadow、业务标注与误报漏报验收尚未完成。
+- 产品版本 3.43.0 → **3.44.0**；协议保持 **3.27**（独立入口未扩展 `iris` agent-spec），配置数据版本不变。
+
+**上一版 v3.43.0 (2026-10-19)** - 记忆置顶：长期规则免于自动老化：
 - 🐛 **长期规则会被静默归档**：`daily-start` 每天把 `updated_at` 超过 90 天的纠正记录移入 `corrections_archive.json`。像「双周报沉淀与发布规则」这类长期口径不会每天更新，到期后会在**没有任何告警**的情况下从 `iris ask` 召回与记忆提取提示词中消失
 - ✅ **新增 `pinned` 置顶机制**：纠正记录支持 `pinned` / `pinned_at`，`memory-pin --concept <概念> [--unpin]` 人工置顶。置顶项免于自动老化、不出现在 `list_stale`，并在问答召回与记忆提取提示词中**不占普通名额**（置顶全部在前，普通项仍按原上限 5 / 10 条选取）
 - ✅ **人工标记不会被内容更新洗掉**：正则 / LLM 内容更新、CC→Iris 同步、普通合并导入都保留已有置顶与确认元数据；LLM 与普通 CC 文本不能自行置顶/取消置顶；`restore_archived` 以当前记录的人工元数据为准；`memory-import --replace` 仍是完整替换，输入须自带标记
@@ -378,10 +386,10 @@ iris3/
 │       └── asr/         #   ASR 提示词子系统（术语提取/热词/Prompt优化/版本管理）
 ├── scripts/            # CLI 入口 + 委托脚本
 ├── templates/          # Prompt / Wiki 模板
-├── tests/              # 3,538 用例
-│   ├── unit/           #   按 unit 标记运行；全项目 unit 2,336 项
-│   ├── integration/    #   集成测试（248 用例）
-│   └── （顶层）        #   按模块组织的端到端/回归测试；全项目 integration 1,202 项
+├── tests/              # 最终全库 4,389 passed（覆盖率 75.54%，零 warnings）
+│   ├── unit/           #   按 unit 标记运行（含观察助手回归测试）
+│   ├── integration/    #   集成测试
+│   └── （顶层）        #   按模块组织的端到端/回归测试
 ├── config/             # *.json gitignored，*.example 版本控制
 ├── .github/workflows/  # CI 流水线（Python 3.11-3.13 矩阵）
 ├── Makefile            # 常用开发命令

@@ -60,6 +60,32 @@ class LLMService:
         """获取完整的 provider 实例（高级用法：自定义 route_context 等）。"""
         return self._provider
 
+    def routing_candidates(
+        self, route_context: Dict[str, Any], *, multimodal: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Return ordered routing candidates without credentials.
+
+        Selection follows the provider's actual fallback chain. This method does
+        not invoke a model or change the active model. Callers owning a durable
+        attempt budget can select a candidate and use the exact-call APIs.
+        """
+        decision = self._provider._router.route(dict(route_context))
+        candidates = []
+        seen = set()
+        for role, model_id, config in self._provider._build_fallback_chain(decision):
+            if multimodal and not config.get("multimodal", False):
+                continue
+            if not config.get("enabled", True) or (role, model_id) in seen:
+                continue
+            seen.add((role, model_id))
+            candidates.append({
+                "role": role, "model_id": model_id,
+                "model": str(config.get("model", "")),
+                "provider": str(config.get("provider", "")),
+                "matched_rule": decision.matched_rule,
+            })
+        return candidates
+
     # ── 缓存访问 ────────────────────────────────────────────────────
 
     def _cache_context(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -231,6 +257,7 @@ class LLMService:
         max_tokens: Optional[int] = None,
         max_retries: Optional[int] = None,
         extra_body: Optional[Dict[str, Any]] = None,
+        _deadline: Optional[float] = None,
     ) -> GenerationResult:
         """精确调用指定 (role, model_id) 的模型，跳过路由/降级链。
 
@@ -257,6 +284,7 @@ class LLMService:
             response = self._provider.generate_as(
                 role, model_id, request,
                 temperature=temperature, max_tokens=max_tokens, max_retries=max_retries,
+                **({"_deadline": _deadline} if _deadline is not None else {}),
             )
         except LLMProviderError as exc:
             logger.error("LLM 精确调用失败 (%s/%s): %s", role, model_id, exc)
@@ -282,6 +310,7 @@ class LLMService:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         max_retries: Optional[int] = None,
+        _deadline: Optional[float] = None,
     ) -> str:
         """精确调用指定 (role, model_id) 的多模态模型，跳过路由/降级链。
 
@@ -299,6 +328,7 @@ class LLMService:
             return self._provider.generate_multimodal_as(
                 role, model_id, content_parts, ctx,
                 temperature=temperature, max_tokens=max_tokens, max_retries=max_retries,
+                **({"_deadline": _deadline} if _deadline is not None else {}),
             )
         except LLMProviderError as exc:
             logger.error("LLM 多模态精确调用失败 (%s/%s): %s", role, model_id, exc)

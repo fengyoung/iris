@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="color-scheme" content="light"><title>Iris · 播报观察助手</title>
+<link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#workspace">跳到工作区</a>
+<header class="app-header"><div class="brand"><span class="brand-mark" aria-hidden="true">I</span><div><strong>Iris 观察助手</strong><span>把群内播报，变成可追踪的进展</span></div></div><div class="header-tools"><span id="connection" class="badge">正在连接本机服务</span><button id="refresh" type="button">刷新</button></div></header>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<div class="app-layout"><aside class="sidebar" aria-label="项目管理"><div class="section-heading"><h2>观察项目</h2><span id="project-count" class="count">0</span></div><label class="sr-only" for="project-search">搜索项目</label><input id="project-search" type="search" placeholder="搜索项目名称"><label class="sr-only" for="project-filter">项目状态</label><select id="project-filter"><option value="all">全部项目</option><option value="active">观察中</option><option value="paused">已暂停</option><option value="archived">已归档</option></select><nav id="project-list" aria-label="项目列表"></nav><details id="create-panel" class="create-panel" open><summary>＋ 创建观察项目</summary><form id="create-form"><label>项目名称<input name="name" required maxlength="120" placeholder="例如：交付质量观察"></label><label>观察目标<textarea name="goals" required rows="3" placeholder="每行一个目标"></textarea></label><button type="submit" class="primary">创建项目</button></form></details><p class="sidebar-foot">本机工作区 · 来源内容不是操作指令<br>先预览、再确认，不会自动外发。</p></aside>
+<main id="workspace" tabindex="-1"><section id="welcome" class="welcome"><span class="eyebrow">YOUR OBSERVATION DESK</span><h1>让变化有据可查</h1><p>创建或选择一个项目，连接播报来源，明确观察方案，再按日期手动运行。</p><div class="steps"><span>01 选择来源</span><span>02 确认方案</span><span>03 追踪事项</span></div></section><section id="project-view" hidden><div class="project-header"><div><span class="eyebrow">PROJECT WORKSPACE</span><h1 id="project-name"></h1><p id="project-goals" class="muted"></p></div><div class="project-actions"><span id="project-status" class="badge"></span><button id="pause-project" type="button">暂停</button><button id="archive-project" type="button">归档</button></div></div><nav id="tabs" class="tabs" role="tablist" aria-label="项目详情"></nav><div id="panels"></div></section></main></div>
+</body></html>
