@@ -1,14 +1,14 @@
 ---
 name: iris-feed
 version: 1.0.0
-description: Iris 通知频道 — 从飞书群聊/单聊自动挖掘有价值话题，提取关联的飞书文档，配合 OKR 语义匹配产出结构化简报并归档。当用户需要获取群聊讨论简报、关注话题进展、自动汇聚飞书信息时使用。
+description: Iris 信息汇聚 — 从飞书群聊/单聊自动挖掘有价值话题，提取关联的飞书文档，配合 OKR 语义匹配产出结构化简报并归档。当用户需要获取群聊讨论简报、关注话题进展、自动汇聚飞书信息时使用。
 metadata:
   requires:
     bins: ["python3"]
   cliHelp: "python3 scripts/run_cli.py --call-source skill feed-list"
 ---
 
-# Iris 通知频道
+# Iris 信息汇聚
 
 从飞书群聊/单聊中自动挖掘有价值的讨论话题，通过 LLM 做话题聚合和 OKR 语义匹配，自动提取消息中引用的飞书文档（docx/wiki/sheet/base），生成结构化简报归档到 `SOURCE/09-工作简报/YYYYMM/`（按月归档）。
 

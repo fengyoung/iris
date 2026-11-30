@@ -69,10 +69,18 @@ class _CaptureSession(QObject):
             window.started_at = time.monotonic() - self.offset_ms / 1000 - elapsed
             window.project['status'] = 'interviewing'
             window.save()
-            window.tabs.setCurrentIndex(1)
+            if getattr(window,'review_flow',None) is not None:
+                window.tabs.setCurrentWidget(window.aligned)
+            else:
+                window.tabs.setCurrentIndex(1)
         # Preserve regular transcript/error/status handling on the main thread.
         window.audio_event.emit(event)
+        if kind == 'final' and getattr(window,'review_flow',None) is not None:
+            # Legacy on_audio persists only a mutable status label, which cloud correction
+            # may replace. Keep original ASR uncertainty independent of that label.
+            self._mark_final(window,event)
         if kind == 'finalized':
+            self.clean_stop = self.started and event.get('state') == 'stopped'
             self.finished = True
             started_at = getattr(window, 'started_at', None)
             if started_at is not None:
@@ -83,12 +91,37 @@ class _CaptureSession(QObject):
             window.pause_button.setText('暂停')
             window.runtime = None
             if window.save() is False:
-                window.error('采集已停止，但项目保存失败；录音会话保留，请恢复后重试整理。')
+                message='采集已停止，但转写保存失败；未生成评价。请重试保存。'
+                self._review_problem(message)
+                window.error(message)
                 return
             if self.recording_session:
                 self._finalize_recording_async()
             else:
-                window.statusBar().showMessage('采集已结束，材料已保存；请复核记录后主动生成评价。')
+                self._after_saved('采集已结束，材料已保存；请复核记录后主动生成评价。')
+
+    def _mark_final(self, window, event):
+        track=event.get('track')
+        start=event.get('start_ms',0)/1000
+        for row in reversed(window.project.get('transcript',[])):
+            if row.get('source')==track and row.get('start')==start and row.get('raw')==event.get('text'):
+                row['speaker_uncertain']=event.get('speaker_state')=='uncertain'
+                row['boundary_uncertain']=bool(event.get('boundary_uncertain'))
+                break
+
+    def _review_problem(self, message):
+        flow=getattr(self.window,'review_flow',None)
+        if flow is not None:
+            flow.capture_problem(self.project_id,message)
+
+    def _after_saved(self, legacy_message):
+        flow=getattr(self.window,'review_flow',None)
+        if flow is None:
+            self.window.statusBar().showMessage(legacy_message)
+        elif self.clean_stop:
+            flow.after_capture(self.project_id)
+        else:
+            self._review_problem('采集未完整结束。仅保留已收到的转写，未自动生成评价。')
 
     def _finalize_recording_async(self):
         from .workers import Job
@@ -118,11 +151,13 @@ class _CaptureSession(QObject):
         if not window.project or window.project['id'] != self.project_id:
             return
         _merge_managed_project(window.project, updated)
-        window.statusBar().showMessage('采集已结束，录音与时间轴已保存。')
+        self._after_saved('采集已结束，录音与时间轴已保存。')
 
     @Slot(str)
     def _recording_error(self, message):
-        self.window.error('录音整理未完成，源文件已保留：' + message)
+        problem='录音整理未完成，源文件已保留。已保存的转写可继续生成评价：' + message
+        self._review_problem(problem)
+        self.window.error(problem)
 
     @Slot()
     def _recording_done(self):
@@ -174,7 +209,7 @@ def start_capture_dialog(window):
     process = QProcess(dialog)
     timer = QTimer(dialog)
     timer.setSingleShot(True)
-    action = {'name': None, 'timed_out': False}
+    action = {'name': None, 'timed_out': False, 'feishu_only': getattr(window, 'review_flow', None) is not None}
 
     def busy(value):
         refresh.setEnabled(not value)
@@ -225,6 +260,8 @@ def start_capture_dialog(window):
             process.waitForFinished(1000)
 
     dialog.finished.connect(close_process)
+    if action['feishu_only']:
+        QTimer.singleShot(0, dialog, lambda: command('list', ['--list']))
     dialog.exec()
 
 
@@ -242,24 +279,7 @@ def _complete_devices(code, exit_status, process, timer, action, apps, mics, sta
         except (ValueError, TypeError):
             errors.append('音频组件返回无效协议数据')
     if action['name'] == 'list':
-        old_pid, old_mic = apps.currentData(), mics.currentData()
-        apps.clear()
-        mics.clear()
-        for event in events:
-            if event.get('event') != 'devices':
-                continue
-            for item in event.get('applications', []):
-                pid = item.get('pid')
-                if isinstance(pid, int) and pid > 0:
-                    apps.addItem(str(item.get('name') or pid), pid)
-            for item in event.get('microphones', []):
-                uid = item.get('id')
-                if isinstance(uid, str) and uid:
-                    mics.addItem(str(item.get('name') or '麦克风'), uid)
-        for combo, old in ((apps, old_pid), (mics, old_mic)):
-            index = combo.findData(old)
-            if index >= 0:
-                combo.setCurrentIndex(index)
+        _populate_devices(events, apps, mics, action.get('feishu_only'))
     for event in events:
         if event.get('event') == 'error':
             errors.append(str(event.get('message') or event.get('code')))
@@ -274,8 +294,40 @@ def _complete_devices(code, exit_status, process, timer, action, apps, mics, sta
         status.setText('授权操作完成，请刷新设备。' if granted else '权限尚未全部允许，请在系统设置中检查。')
     elif apps.count() and mics.count():
         status.setText('请选择会议应用和麦克风。开始后观察双方转写确认收音。')
+    elif action.get('feishu_only'):
+        status.setText('未找到飞书会议应用或麦克风；打开飞书，检查系统权限后点击刷新。不会采集其他应用。')
     else:
         status.setText('未找到可用会议应用或麦克风；请打开会议软件、检查设备和权限后刷新。')
+
+
+def _populate_devices(events, apps, mics, feishu_only):
+    old_pid, old_mic = apps.currentData(), mics.currentData()
+    apps.clear()
+    mics.clear()
+    for event in events:
+        if event.get('event') != 'devices':
+            continue
+        for item in event.get('applications', []):
+            pid = item.get('pid')
+            if feishu_only and not _is_feishu(item):
+                continue
+            if isinstance(pid, int) and pid > 0:
+                apps.addItem(str(item.get('name') or pid), pid)
+        for item in event.get('microphones', []):
+            uid = item.get('id')
+            if isinstance(uid, str) and uid:
+                mics.addItem(str(item.get('name') or '麦克风'), uid)
+    for combo, old in ((apps, old_pid), (mics, old_mic)):
+        index = combo.findData(old)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+
+def _is_feishu(item):
+    bundle=str(item.get('bundle_id') or '').lower()
+    if bundle:
+        return bundle in {'com.electron.lark','com.larksuite.lark','com.bytedance.feishu'}
+    return str(item.get('name') or '').strip().casefold() in {'飞书','lark','feishu'}
 
 
 def _begin_capture(window, path, dialog, apps, mics, mode, correction, status):

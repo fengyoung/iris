@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QScrollArea,
 )
+from .review_flow import _flatten, evidence_hints, form_text
 from .services import DIMENSIONS, RATINGS, VALUES_RATINGS, standard_check
 
 
@@ -107,12 +109,20 @@ class EvaluationPanel(QWidget):
     changed = Signal()
     confirm_requested = Signal()
     evidence_requested = Signal(str)
+    retry_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.project = None
         self.loading = False
+        self.preview_mode = False
         layout = QVBoxLayout(self)
+        self.review_status = QLabel()
+        self.review_status.setTextFormat(Qt.PlainText)
+        self.review_status.setWordWrap(True)
+        self.review_status.hide()
+        layout.addWidget(self.review_status)
+        self.hints = []
         self.summary = QPlainTextEdit()
         self.summary.setPlaceholderText("面试过程总结 / 总体评价")
         self.summary.setMaximumHeight(110)
@@ -142,6 +152,9 @@ class EvaluationPanel(QWidget):
             form.addWidget(reason)
             editor = EvidenceEditor()
             form.addWidget(editor)
+            hint = self._hint_label()
+            form.addWidget(hint)
+            self.hints.append(hint)
             self.evidence_editors.append(editor)
             self.rows.append((rating, reason, evidence_button))
             rating.currentTextChanged.connect(self.commit)
@@ -171,6 +184,8 @@ class EvaluationPanel(QWidget):
         self.skills_evidence.changed.connect(self.commit)
         self.skills_evidence.navigate.connect(self.evidence_requested)
         fields.addRow("专项技能证据", self.skills_evidence)
+        self.skills_hint = self._hint_label()
+        fields.addRow(self.skills_hint)
         self.follow_up = QPlainTextEdit()
         self.follow_up.setMaximumHeight(90)
         self.follow_up.setPlaceholderText("下一轮需要补充验证的问题")
@@ -199,6 +214,50 @@ class EvaluationPanel(QWidget):
         confirm.setObjectName("primary")
         confirm.clicked.connect(self.confirm_requested)
         layout.addWidget(confirm)
+        self.confirm = confirm
+        actions = QHBoxLayout()
+        self.copy_button = QPushButton("复制公司评价")
+        self.copy_button.setObjectName("primary")
+        self.copy_button.clicked.connect(self.copy_review)
+        self.retry_button = QPushButton("重试生成")
+        self.retry_button.clicked.connect(self.retry_requested)
+        actions.addWidget(self.copy_button)
+        actions.addWidget(self.retry_button)
+        layout.addLayout(actions)
+        self.copy_button.hide()
+        self.retry_button.hide()
+
+    @staticmethod
+    def _hint_label():
+        hint = QLabel()
+        hint.setTextFormat(Qt.PlainText)
+        hint.setWordWrap(True)
+        hint.hide()
+        return hint
+
+    def set_preview_mode(self, enabled=True):
+        self.preview_mode = enabled
+        self.confirm.setVisible(not enabled)
+        self.copy_button.setVisible(enabled)
+        self.retry_button.hide()
+        for editor in [*self.evidence_editors, self.skills_evidence]:
+            editor.available.setVisible(not enabled)
+            editor.add_button.setVisible(not enabled)
+            editor.remove_button.setVisible(not enabled)
+        for _, _, button in self.rows:
+            button.setVisible(not enabled)
+
+    def set_review_status(self, message, retry=False):
+        self.review_status.setText(message or '')
+        self.review_status.setVisible(self.preview_mode and bool(message))
+        self.retry_button.setVisible(self.preview_mode and retry)
+        self.copy_button.setEnabled(bool((self.project or {}).get('evaluation', {}).get('draft')))
+
+    def copy_review(self):
+        if self.project:
+            text = form_text(self.project)
+            if text:
+                QApplication.clipboard().setText(text)
 
     @staticmethod
     def _string(value):
@@ -231,12 +290,44 @@ class EvaluationPanel(QWidget):
         self.conclusion.setPlainText(self._string(draft.get("conclusion", "")))
         self.level.setText(self._string(ev.get("suggested_level")))
         self.loading = False
+        self._shown = self._visible_fields()
         self.update_check()
+        self.refresh_hints()
+        self.copy_button.setEnabled(bool(draft))
+
+    def _visible_fields(self):
+        draft = {'summary': self.summary.toPlainText(), 'result': self.result.currentText(),
+                 'conclusion': self.conclusion.toPlainText(), 'follow_up': self.follow_up.toPlainText(),
+                 'skills': {'match': self.match.currentText(), 'evidence': list(self.skills_evidence.refs),
+                            **{k: e.toPlainText() for k,e in self.skills.items()}},
+                 'leadership': [{'dimension': name, 'rating': rating.currentText(),
+                                 'reason': reason.toPlainText(), 'evidence': list(self.evidence_editors[i].refs)}
+                                for i,(name,(rating,reason,_)) in enumerate(zip(DIMENSIONS,self.rows))]}
+        return _flatten(draft)
+
+    def refresh_hints(self):
+        if not self.preview_mode or not self.project:
+            return
+        draft = self.project.get('evaluation', {}).get('draft', {})
+        rows = {r['dimension']:r for r in draft.get('leadership', [])}
+        items = [(hint,rows.get(name,{})) for name,hint in zip(DIMENSIONS,self.hints)]
+        items.append((self.skills_hint,draft.get('skills',{})))
+        for hint,row in items:
+            message=evidence_hints(self.project,row)
+            hint.setText(message)
+            hint.setVisible(bool(message))
 
     def commit(self):
         if self.loading or self.project is None:
             return
         ev = self.project.setdefault("evaluation", {})
+        if self.preview_mode:
+            visible = self._visible_fields()
+            changed = {key for key,item in visible.items() if item != self._shown.get(key)}
+            if 'manual_fields' not in ev and ev.get('draft') and not ev.get('auto_review', {}).get('fields'):
+                changed.update(_flatten(ev['draft']))  # legacy form without provenance
+            ev['manual_fields'] = sorted(set(ev.get('manual_fields', [])) | changed)
+            self._shown = visible
         draft = ev.setdefault("draft", {})
         previous = {r["dimension"]: r for r in draft.get("leadership", [])}
         draft["summary"] = self.summary.toPlainText()
@@ -263,6 +354,8 @@ class EvaluationPanel(QWidget):
         ev["suggested_level"] = self.level.text() or None
         ev["needs_review"] = True
         self.update_check()
+        self.refresh_hints()
+        self.copy_button.setEnabled(bool(draft))
         self.changed.emit()
 
     def update_check(self):

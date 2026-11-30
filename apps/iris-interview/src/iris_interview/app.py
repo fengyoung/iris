@@ -16,14 +16,14 @@ def main(argv=None):
     parser.add_argument("--screenshot")
     args = parser.parse_args(argv)
     from PySide6.QtWidgets import QApplication
-    from .ui import MainWindow
+    from .simple_ui import InterviewWindow
     from .resume import make_blocks
 
     application = QApplication(sys.argv[:1])
     temporary = (
         tempfile.TemporaryDirectory(prefix="iris-interview-demo-") if args.demo or args.smoke_test else None
     )
-    window = MainWindow(args.data_dir or (temporary.name if temporary else None))
+    window = InterviewWindow(temporary.name if temporary else args.data_dir)
     if args.demo or args.smoke_test:
         p = window.store.create_project(
             name="合成演示 · 算法工程师 · 一面", candidate="演示候选人", job="算法工程师"
@@ -53,9 +53,12 @@ def main(argv=None):
                 }
             ],
         }
+        p['match_summary']='推荐岗位：算法工程师 · 基本匹配（演示）\n推荐系统和检索项目与岗位相关；个人贡献和实验归因仍需面试核实。'
+        for number, block, question in [(2,blocks[1],'你个人作出了哪个关键决策？'),(3,blocks[2],'评估集如何反映真实线上问题？')]:
+            p['plan']['questions'].append({'id':f'demo-q{number}','block_id':block['id'],'text':question})
         p = window.store.save_project(p)
         window.open_project(p)
-        window.tabs.setCurrentIndex(1)
+        window.tabs.setCurrentWidget(window.aligned)
     window.show()
     if args.smoke_test or args.screenshot:
         application.processEvents()

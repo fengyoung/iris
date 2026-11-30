@@ -405,7 +405,7 @@ class AsrCorrector:
 
     def _correct_llm(self, text: str, dict_applied: List[str],
                       *, force_no_context: bool = False,
-                      _deadline_override: Optional[float] = None) -> Tuple[str, List[str], int]:
+                      _deadline_override: Optional[float] = None) -> Tuple[str, bool, int]:
         """Step 2：LLM 校正。
 
         Args:
@@ -413,14 +413,14 @@ class AsrCorrector:
             _deadline_override: 覆盖默认 deadline（用于 A/B 基线等独立时间预算场景）
 
         Returns:
-            (corrected_text, llm_specific_applied_rules, time_ms)
+            (corrected_text, validated_llm_response, time_ms)
         """
         if not self._prompt:
             _log("[Iris] ⚠ LLM 跳过：Prompt 未加载")
-            return text, [], 0
+            return text, False, 0
         if self._llm_service is None and self._provider is None:
             _log("[Iris] ⚠ LLM 跳过：Provider 未初始化")
-            return text, [], 0
+            return text, False, 0
 
         # 计算降级链 deadline：ASR 实时场景的总时间预算
         deadline = _deadline_override or (time.monotonic() + self._llm_timeout_ms / 1000.0)
@@ -435,9 +435,9 @@ class AsrCorrector:
             if response_text and response_text.strip():
                 llm_output = response_text.strip()
                 if not self._validate_llm_output(text, llm_output):
-                    return text, [], elapsed_ms
+                    return text, False, elapsed_ms
                 _log(f"[Iris] ✅ {label}完成 ({elapsed_ms}ms, {model_info})")
-                return llm_output, [], elapsed_ms
+                return llm_output, True, elapsed_ms
         except Exception as e:
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             error_msg = str(e)
@@ -446,7 +446,7 @@ class AsrCorrector:
             else:
                 _log(f"[Iris] ⚠ LLM 校正失败 ({elapsed_ms}ms): {e}")
 
-        return text, [], 0
+        return text, False, 0
 
     def correct_full(self, text: str) -> Tuple[str, List[str]]:
         """Step 1 → Step 2：替换词典 + LLM 校正。
@@ -767,7 +767,7 @@ class AsrCorrector:
     def _llm_refine(self, snap_raw: str, snap_fast: str,
                     dict_applied: List[str], snap_gen: int) -> None:
         """LLM 线程：精修 → 代际检查 → A/B 对比 → 写回 → 记录。"""
-        llm_result, _, llm_ms = self._correct_llm(snap_fast, dict_applied)
+        llm_result, confirmed, llm_ms = self._correct_llm(snap_fast, dict_applied)
         # 代际检查：新 _tick 已触发 → 光标位置已变化 → 放弃替换
         if self._tick_generation != snap_gen:
             _log(f"[Iris] ⚠ LLM 结果已过期（新输入到达），放弃替换 ({llm_ms}ms)")
@@ -784,12 +784,17 @@ class AsrCorrector:
                 return
             ab_data = self._run_ab_baseline(snap_fast, dict_applied, llm_result, llm_ms, snap_gen)
 
-        if llm_result == snap_fast:
-            _log(f"[Iris] ✓ LLM 确认 ({llm_ms}ms): 无需修改")
+        if self._tick_generation != snap_gen or self._shutdown_requested.is_set():
+            return
+        # 有效回复即写回一次：即使内容相同，删除再粘贴也是校正完成的反馈。
+        if confirmed:
+            self._write_back_llm(llm_result, snap_raw)
+        if not confirmed or llm_result == snap_fast:
+            if confirmed:
+                _log(f"[Iris] ✓ LLM 确认 ({llm_ms}ms): 无需修改")
             self._record(snap_raw, snap_fast, llm_result, dict_applied, llm_ms, context_ab=ab_data)
             return
 
-        self._write_back_llm(llm_result, snap_raw)
         llm_diff = _diff_changes(snap_fast, llm_result)
         if llm_diff:
             _log(f"[Iris] 🤖 LLM 精修 ({llm_ms}ms): {', '.join(llm_diff)}")

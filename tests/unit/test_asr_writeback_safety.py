@@ -55,6 +55,28 @@ def test_failure_latches_across_fast_and_llm_paths(mode, raises):
         engine._llm_executor.shutdown(wait=True)
 
 
+@pytest.mark.parametrize(("raw", "response", "should_write"), [
+    ("今天开会", "今天开会", True),  # 原文无需修改
+    ("今天开惠", "今天开会", True),  # LLM 确认词典结果
+    ("今天开会", "", False),        # 空回复不是确认
+    ("今天开会", "完全无关的内容", False),
+])
+def test_llm_confirmation_writeback(raw, response, should_write):
+    with patch("iris.wiki.asr.corrector._load_vocotype_hotkey", return_value=(0, 0)):
+        engine = AsrCorrector({}, llm_prompt="校正")
+    try:
+        with patch.object(engine, "_provider", Mock()), \
+             patch.object(engine, "_invoke_llm", return_value=(response, "mock")), \
+             patch("iris.wiki.asr.corrector._replace_text_in_place", return_value=True) as replace:
+            engine._llm_refine(raw, "今天开会", [], engine._tick_generation)
+        if should_write:
+            replace.assert_called_once_with("今天开会", raw)
+        else:
+            replace.assert_not_called()
+    finally:
+        engine._llm_executor.shutdown(wait=True)
+
+
 def test_partial_native_timeout_disables_later_deletion():
     cg, cf = Mock(), Mock()
     cg.CGEventCreateKeyboardEvent.side_effect = [11, 12, 13, 14]

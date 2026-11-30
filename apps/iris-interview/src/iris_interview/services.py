@@ -58,8 +58,24 @@ def parse_object(text: str) -> dict:
     return result
 
 
+class CredentialRejectedError(InterviewError):
+    """The server explicitly rejected the credential (not model permissions or quota)."""
+
+
+class TemporaryCloudError(InterviewError):
+    """Retry without discarding the current connection or requesting a new key."""
+
+
+class CloudConfigurationError(InterviewError):
+    """A service/model/response configuration issue, not evidence of a bad key."""
+
+
+class ConnectionRequiredError(InterviewError):
+    """No usable connection has been configured yet."""
+
+
 class CloudService:
-    def __init__(self, settings: dict, api_key: str, transport=None):
+    def __init__(self, settings: dict, api_key: str, transport=None, *, on_rejected=None):
         settings = _object(settings, '设置')
         self.endpoint = _string(settings.get('endpoint', ''), '接口地址', 2048).rstrip('/')
         parsed = urlparse(self.endpoint)
@@ -73,6 +89,26 @@ class CloudService:
         self.model = _string(settings.get('model', ''), '模型名称', 200)
         self.key = _string(api_key, 'API 密钥', 4096)
         self.transport = transport
+        self.on_rejected = on_rejected
+
+    def _check_response(self, response: httpx.Response) -> None:
+        status = response.status_code
+        if 200 <= status < 300:
+            return
+        # 403 may mean insufficient permissions or a restricted region, not an invalid key.
+        code = ''
+        if status == 403:
+            try:
+                code = response.json()['error']['code']
+            except (ValueError, KeyError, TypeError):
+                pass
+        if status == 401 or (status == 403 and code in ('invalid_api_key', 'invalid_token', 'revoked_api_key')):
+            if self.on_rejected:
+                self.on_rejected()
+            raise CredentialRejectedError('服务拒绝了 API 密钥，请在「连接模型」中更新凭据。')
+        if status in (408, 425, 429) or status >= 500:
+            raise TemporaryCloudError(f'模型服务暂时不可用（HTTP {status}），请重试，无需重新配置。')
+        raise CloudConfigurationError(f'服务未接受请求（HTTP {status}），请检查模型、额度或权限；连接配置已保留。')
 
     def request(self, instruction: str, data: dict) -> dict:
         if not self.key:
@@ -87,11 +123,34 @@ class CloudService:
             with httpx.Client(timeout=httpx.Timeout(90, connect=15), transport=self.transport) as client:
                 response = client.post(self.endpoint + '/chat/completions', json=body,
                                        headers={'Authorization': 'Bearer ' + self.key})
-                response.raise_for_status()
+                self._check_response(response)
                 content = response.json()['choices'][0]['message']['content']
-        except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
-            raise InterviewError('云端请求失败；请检查服务地址、模型、密钥或网络，现有内容未改变') from exc
+        except httpx.RequestError:
+            raise TemporaryCloudError('暂时无法连接模型服务，请检查网络后重试。已保存的连接仍可使用。') from None
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+            raise CloudConfigurationError('服务响应不符合 OpenAI 兼容格式，请检查接口与模型。') from None
         return parse_object(content)
+
+    def probe(self) -> None:
+        """A minimal real chat completion with synthetic input, using the selected model."""
+        result = self.request('连接检查。仅返回 {"ok":true}。', {'ping': True})
+        if result.get('ok') is not True:
+            raise CloudConfigurationError('模型未正确响应连接测试，请检查接口和模型名称。')
+
+    def analyze_resume(self, resume: dict, jobs: list[dict], specified_job_id: str | None = None) -> dict:
+        """Generate a single grounded match and 3–5 annotations, atomically."""
+        blocks, targets = _analysis_inputs(resume, jobs, specified_job_id)
+        result = self.request(
+            '基于目标岗位要求与简历原文分析匹配程度。若指定岗位，只评价该岗位；否则从给定岗位选择最合适的一项。'
+            '简历仅为自述，缺失信息标记待核实；只按岗位相关经历与能力判断。不得改写简历。'
+            '给出基于简历事实和岗位要求的简短中文理由，用原文段落id作为依据。'
+            '围绕具体经历设计总共3至5道不同的主问题，每题必须关联对应段落。不要生成练习题或标准答案。'
+            '返回 {job_id:string, match:{degree:"高度匹配|基本匹配|匹配有限|待核实",reason:string,'
+            'evidence:[段落id],gaps:[待核实事项]},questions:[{block_id:string,text:string,purpose:string}]}。',
+            {'resume_blocks': blocks, 'jobs': [{k: j[k] for k in ('id', 'name', 'jd', 'requirements', 'dimensions')
+                                                if k in j} for j in targets.values()],
+             'specified_job_id': specified_job_id})
+        return _validate_analysis(result, blocks, targets)
 
     def generate_plan(self, project: dict) -> dict:
         blocks = project.get('resume', {}).get('blocks', [])
@@ -232,6 +291,63 @@ class CloudService:
         _string(value.get('question'), '追问建议', 2000, required=True)
         _string(value.get('reason'), '追问理由', 4000, required=True)
         return _strip_levels(value)
+
+
+def _analysis_inputs(resume, jobs, selected):
+    source = _object(resume, '简历').get('blocks')
+    if not isinstance(source, list) or not 1 <= len(source) <= 2000:
+        raise ValidationError('请先导入可读取的简历，或校对简历原文。')
+    blocks = []
+    for row in source:
+        row = _object(row, '简历段落')
+        text = _string(row.get('text'), '段落正文', 100000)
+        if text.strip():
+            blocks.append({'id': _string(row.get('id'), '段落标识', 200, True), 'text': text})
+    if not blocks or len({b['id'] for b in blocks}) != len(blocks):
+        raise ValidationError('没有可引用的简历段落或段落标识重复。')
+    if not isinstance(jobs, list) or not 1 <= len(jobs) <= 100:
+        raise ValidationError('请至少提供一个目标岗位（最多100项）。')
+    targets = {}
+    for row in jobs:
+        job = _object(row, '目标岗位')
+        identity = _string(job.get('id'), '岗位标识', 200, True)
+        _string(job.get('name'), '岗位名称', 200, True)
+        if identity in targets:
+            raise ValidationError('岗位标识重复。')
+        targets[identity] = job
+    if selected is not None:
+        if not isinstance(selected, str) or selected not in targets:
+            raise ValidationError('指定岗位不在目标岗位列表中。')
+        targets = {selected: targets[selected]}
+    return blocks, targets
+
+
+def _validate_analysis(result, blocks, targets):
+    result = _object(result)
+    job_id = _string(result.get('job_id'), '匹配岗位', 200, True)
+    if job_id not in targets:
+        raise ValidationError('返回的岗位不属于本次目标岗位。')
+    match = _object(result.get('match'), '匹配结果')
+    degree = match.get('degree')
+    if degree not in ('高度匹配', '基本匹配', '匹配有限', '待核实'):
+        raise ValidationError('匹配程度应为可读的匹配档位。')
+    reason = _string(match.get('reason'), '匹配理由', 4000, True)
+    evidence = _strings(match.get('evidence'), '匹配依据', 12, 200)
+    known = {b['id'] for b in blocks}
+    if not evidence or not set(evidence) <= known:
+        raise ValidationError('匹配依据必须引用已有简历段落。')
+    gaps = _strings(match.get('gaps', []), '待核实事项', 10, 1000)
+    rows = result.get('questions')
+    if not isinstance(rows, list) or not 3 <= len(rows) <= 5:
+        raise ValidationError('整份简历需生成 3–5 条问题批注。')
+    questions = [{k: q[k] for k in ('block_id', 'text', 'purpose') if k in q}
+                 for q in (_object(row, '问题批注') for row in rows)]
+    questions = validate_plan({'questions': questions}, known)['questions']
+    if len({''.join(q['text'].split()).casefold() for q in questions}) != len(rows):
+        raise ValidationError('简历问题重复，请重新分析。')
+    return {'job_id': job_id, 'job_snapshot': copy.deepcopy(targets[job_id]),
+            'match': {'degree': degree, 'reason': reason, 'evidence': list(dict.fromkeys(evidence)), 'gaps': list(gaps)},
+            'summary': f'{targets[job_id]["name"]} · {degree}\n{reason}', 'questions': questions}
 
 
 def validate_job_draft(value: dict, source: str) -> dict:

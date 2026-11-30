@@ -43,7 +43,7 @@ def _run(el: ET.Element, wire: bool, depth: int = 0) -> ET.Element:
         raise CodecError(f"原生表格 <{el.tag}> 内容不合法")
     out = ET.Element(el.tag, _attrs(el, set(), wire))
     out.text, out.tail = el.text, el.tail
-    out.extend(_run(c, wire, depth + 1) for c in el)
+    out.extend(list(_run(c, wire, depth + 1) for c in el))
     return out
 
 
@@ -55,7 +55,7 @@ def _paragraph(el: ET.Element, wire: bool) -> ET.Element:
         del attrs["align"]  # Feishu can omit this default on fetch.
     out = ET.Element("p", attrs)
     out.text = el.text
-    out.extend(_run(c, wire) for c in el)
+    out.extend(list(_run(c, wire) for c in el))
     return out
 
 
@@ -68,7 +68,7 @@ def _cell(el: ET.Element, wire: bool) -> ET.Element:
     if attrs.get("vertical-align") == "top":
         del attrs["vertical-align"]
     out = ET.Element("td", attrs)
-    out.extend(_paragraph(p, wire) for p in el)
+    out.extend(list(_paragraph(p, wire) for p in el))
     return out
 
 
@@ -96,7 +96,7 @@ def _canonical_table(table: ET.Element, *, wire: bool) -> ET.Element:
         clone = _container(row, "tr", wire)
         if len(row) != len(columns):
             raise CodecError("原生表格各行必须与列宽定义匹配")
-        clone.extend(_cell(cell, wire) for cell in row)
+        clone.extend(list(_cell(cell, wire) for cell in row))
         body.append(clone)
     if not len(body):
         raise CodecError("原生表格没有数据行")
