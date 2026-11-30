@@ -41,7 +41,7 @@ COMMANDS = [
     "undercover-game-web",
     # ── 委托命令 ──
     "trello", "extract-weekly-reports", "extract-travel-invoice",
-    "sync-memory", "feishu-doc-convert", "chat-digest",
+    "sync-memory", "feishu-doc-convert", "chat-digest", "source-sync",
     "task-panel",
     # ── 信息汇聚 ──
     "feed-setup", "feed-list", "feed-add", "feed-remove",
@@ -172,6 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="asr-corrector 开启上下文 A/B 对比（每句 LLM 跑两次，对比有无上下文的效果）")
     parser.add_argument("--max-asr-length", type=int, default=None,
                         help="asr-corrector 单段转写长度上限（默认 500，长语音场景可放宽，如 2000）")
+    from iris.app.cli._handlers._source_sync import add_sync_options
+    add_sync_options(parser)
     # 飞书文档转换
     parser.add_argument("--url", default="", help="feishu-doc-convert 飞书文档 URL（逗号分隔多文档）")
     parser.add_argument("--from-config", action="store_true", help="feishu-doc-convert / chat-digest 从配置文件读取目标列表")
@@ -267,11 +269,26 @@ def main() -> int:
         return run_delegated_script(_DELEGATED_SCRIPTS[sys.argv[1]], project_root)
 
     parser = build_parser()
-    args = parser.parse_args()
+    if sys.argv[1:2] == ["source-sync"]:
+        from iris.app.cli._handlers._source_sync import build_sync_parser
+        args = build_sync_parser().parse_args()
+    else:
+        args = parser.parse_args()
+        if args.command == "source-sync":  # 兼容全局参数在命令之前的调用。
+            from iris.app.cli._handlers._source_sync import build_sync_parser
+            args = build_sync_parser().parse_args()
 
     # 注入调用来源标记，供 LLMService 读取并写入用量统计
     import os as _os
     _os.environ["IRIS_CALL_SOURCE"] = getattr(args, "call_source", "cli")
+
+    # 同步不加载 LLM/记忆/索引配置，也不创建其工作目录。
+    if args.command == "source-sync":
+        try:
+            return COMMAND_HANDLERS[args.command](args, None, None)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _emit_output(args.command, {"error": str(exc), "type": type(exc).__name__}, pretty=args.pretty)
+            return 1
 
     # workspace 命令：不需要加载完整配置
     if args.command == "workspace":

@@ -104,7 +104,8 @@ def test_catalog_and_empty_jobs(console):
     _, url = console
     code, body = request(url + "/api/catalog")
     assert code == 200
-    assert len(json.loads(body)["commands"]) == 77
+    from iris.app._cli_main import COMMANDS
+    assert len(json.loads(body)["commands"]) == len(COMMANDS)
     code, body = request(url + "/api/jobs")
     assert code == 200
     assert json.loads(body) == {"jobs": []}

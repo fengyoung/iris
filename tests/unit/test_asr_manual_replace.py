@@ -101,8 +101,8 @@ class TestMergeManualReplaceMap:
         return merged, deployed
 
     def test_adds_manual_only_key(self, tmp_path):
-        merged, deployed = self._merge(tmp_path, {"玉斌": "煜彬"}, {"万淘": "万涛"})
-        assert merged == {"万淘": "万涛", "玉斌": "煜彬"}
+        merged, deployed = self._merge(tmp_path, {"玉斌": "煜彬"}, {"章伟": "张伟"})
+        assert merged == {"章伟": "张伟", "玉斌": "煜彬"}
         assert any("手动替换映射 +1" in d for d in deployed)
 
     def test_manual_overrides_generated(self, tmp_path):
@@ -123,12 +123,12 @@ class TestMergeManualReplaceMap:
 
     def test_skips_dangerous_mapping(self, tmp_path):
         """单字高频词会在大面积文本里误伤。"""
-        merged, deployed = self._merge(tmp_path, {"是": "是的"}, {"万淘": "万涛"})
+        merged, deployed = self._merge(tmp_path, {"是": "是的"}, {"章伟": "张伟"})
         assert "是" not in merged
         assert any("跳过 1" in d for d in deployed)
 
     def test_empty_manual_returns_copy(self, tmp_path):
-        generated = {"万淘": "万涛"}
+        generated = {"章伟": "张伟"}
         merged, deployed = self._merge(tmp_path, {}, generated)
         assert merged == generated
         assert merged is not generated
@@ -146,7 +146,7 @@ class TestDeployWritesMergedDict:
 
         data_dir = _write(tmp_path, {"replace_map": {"玉斌": "煜彬", "志成": "智诚"}})
         generated = tmp_path / "asr-replace-dict-x.json"
-        generated.write_text(json.dumps({"replace_map": {"万淘": "万涛"}}), encoding="utf-8")
+        generated.write_text(json.dumps({"replace_map": {"章伟": "张伟"}}), encoding="utf-8")
 
         _wiki._deploy_asr_to_vocotype(
             ["词"], "hw.txt", str(generated), "", "", LOGGER,
@@ -155,7 +155,7 @@ class TestDeployWritesMergedDict:
         written = json.loads(
             (data_dir / "asr_replace_dict.json").read_text(encoding="utf-8"))
         assert written["replace_map"] == {
-            "万淘": "万涛", "玉斌": "煜彬", "志成": "智诚"}
+            "章伟": "张伟", "玉斌": "煜彬", "志成": "智诚"}
 
 
 class TestChannelsAreIndependent:

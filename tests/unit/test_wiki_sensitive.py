@@ -25,7 +25,7 @@ from iris.wiki._sensitive import (
 
 class TestNormalizeForMatch:
     def test_strips_separators_and_lowercases(self):
-        assert normalize_for_match("2026-核心Leader盘点 — 冯扬团队") == "2026核心leader盘点冯扬团队"
+        assert normalize_for_match("2026-核心Leader盘点 — 某团队") == "2026核心leader盘点某团队"
 
     def test_handles_underscore_and_space(self):
         assert normalize_for_match("Leader_盘点") == normalize_for_match("leader 盘点")
@@ -54,7 +54,7 @@ class TestIsSensitivePath:
         # 裸「盘点」不是敏感词：5 篇正常业务文档
         "03-方案报告/2026/20260129-首页推荐feeds系统性盘点.md",
         "09-工作简报/202608/20260804-简报-搜推特征盘点对齐（from飞书）.md",
-        "04-讨论思考/202607/20260728-内部沟通-硬件团队下半年重点项目盘点与团队规划（with万涛）.md",
+        "04-讨论思考/202607/20260728-内部沟通-硬件团队下半年重点项目盘点与团队规划（with某领导）.md",
         "05-会议纪要/202608/20260805-项目讨论-XRay项目「少人工」数据盘点&可行性讨论.md",
         # 裸「定级」不是敏感词：24 篇「拍照3.0外观定级」业务
         "03-方案报告/2026/20260326-拍照3.0手机外观定级方案（meeting汇报）.md",
@@ -64,7 +64,7 @@ class TestIsSensitivePath:
         # 组织架构不是敏感文档
         "02-部门管理/2026/20260710-数据智能+质检研发组织架构-v202606.md",
         # 成员周报正文含敏感词，但文档身份不是
-        "07-成员周报/202607/20260718-周报-w29-许凤翔.md",
+        "07-成员周报/202607/20260718-周报-w29-某成员.md",
     ])
     def test_real_normal_documents_not_flagged(self, path):
         assert is_sensitive_path(path) is False
@@ -88,8 +88,8 @@ class TestIsSensitivePath:
 class TestIsSensitiveTitle:
     @pytest.mark.parametrize("title", [
         "数据智能部 2026 调薪方案",
-        "2026-核心Leader盘点 — 冯扬团队 · 子表2评估过程记录",
-        "2026-核心Leader盘点 — 冯扬团队 · 问答过程记录",
+        "2026-核心Leader盘点 — 某团队 · 子表2评估过程记录",
+        "2026-核心Leader盘点 — 某团队 · 问答过程记录",
         "2.3 930 名单",
         "调薪方案",
     ])
@@ -114,7 +114,7 @@ class TestIsSensitiveTitle:
         """归一化剥离分隔符，使「Leader-盘点」「Leader 盘点」等价命中。
 
         代价是「调-薪」这类被分隔符切开的写法也会命中。这是有意取舍：
-        真实泄漏标题是「2026-核心Leader盘点 — 冯扬团队」，分隔符形态多变，
+        真实泄漏标题是「2026-核心Leader盘点 — 某团队」，分隔符形态多变，
         漏判的代价（敏感内容进 Wiki）远高于误判的代价（少一个候选）。
         误判率的实际防线是全量语料回归——当前 1001 篇文档上误判为 0。
         """
@@ -134,7 +134,7 @@ class TestIsSensitiveTerm:
     def test_real_leaked_hotwords(self, term):
         assert is_sensitive_term(term) is True
 
-    @pytest.mark.parametrize("term", ["3C", "AI", "万涛", "搜推", "XRay拆机检测", "二奢"])
+    @pytest.mark.parametrize("term", ["3C", "AI", "某领导", "搜推", "XRay拆机检测", "二奢"])
     def test_normal_hotwords(self, term):
         assert is_sensitive_term(term) is False
 
@@ -149,8 +149,8 @@ class TestMatchedSensitiveTerm:
 
 class TestFilters:
     def test_filter_sensitive_terms_keeps_order(self):
-        terms = ["调薪方案", "AI", "绩效A级", "万搜", "万涛"]
-        assert filter_sensitive_terms(terms) == ["AI", "万搜", "万涛"]
+        terms = ["调薪方案", "AI", "绩效A级", "万搜", "某领导"]
+        assert filter_sensitive_terms(terms) == ["AI", "万搜", "某领导"]
 
     def test_filter_sensitive_terms_on_drop_callback(self):
         dropped = []

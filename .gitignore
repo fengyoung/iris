@@ -15,6 +15,7 @@ venv/
 
 # Config (user-specific, contains real paths/keys)
 config/*.json
+config/*.lock
 config/*.bak*
 
 # Runtime data (only the approved logo assets are versioned)
@@ -23,6 +24,8 @@ config/*.bak*
 
 # iris-hire 岗位库含内部组织信息，只允许放 data/hiring/（不入仓）
 /.claude/skills/iris-hire/references/job-catalog.md
+# iris-report 发布目标含真实文档 token 与同事邮箱，只留本机
+/.claude/skills/iris-report/references/publish-targets.md
 
 # Working data (raw transcripts, intermediate files)
 /work-data/
@@ -67,6 +70,10 @@ Thumbs.db
 
 # Temp quality docs
 .tmp_quality_docs/
+
+# Internal infrastructure docs (not for public distribution)
+docs/ZZ_TOKENHUB_CONFIG.md
+docs/LLM_CONNECTIVITY_TEST_SUMMARY.md
 
 # Random temp files
 PjMMbaKyroI3X4xMHJ4c0hIln3g

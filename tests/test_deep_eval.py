@@ -140,7 +140,7 @@ class TestSourceLocator:
                     "relative_path": "SOURCE/org.md",
                     "line_start": 21, "line_end": 40,
                     # 证据 chunk：含稀有人名
-                    "content": "数据标注组 Leader 王柳坤，成员 刘佳蓉 归属此组，直报冯扬。",
+                    "content": "数据标注组 Leader 甲乙丙，成员 丁戊己 归属此组，直报庚辛壬。",
                 },
             ],
         }, ensure_ascii=False), encoding="utf-8")
@@ -148,11 +148,11 @@ class TestSourceLocator:
         locator = SourceLocator([str(summary_path)])
         locator.load()
 
-        desc = "该文档列出组织结构，包含刘佳蓉的部门归属及上级信息"
+        desc = "该文档列出组织结构，包含丁戊己的部门归属及上级信息"
         rel = locator.lookup_relevant("SOURCE/org.md", desc)
         assert rel is not None
         # 关键：证据内容被取到
-        assert "刘佳蓉" in rel
+        assert "丁戊己" in rel
         # frontmatter 元数据不应作为证据主体出现
         assert not rel.lstrip().startswith("---")
 

@@ -211,11 +211,11 @@ class TestAsrFormatterGuard:
         from iris.wiki.asr.formatter import format_hotwords_file
 
         out = format_hotwords_file(
-            ["AI", "调薪方案", "万涛", "绩效A级", "搜推"],
+            ["AI", "调薪方案", "某领导", "绩效A级", "搜推"],
             tmp_path / "hotwords.txt",
         )
         written = Path(out).read_text(encoding="utf-8").splitlines()
-        assert written == ["AI", "万涛", "搜推"]
+        assert written == ["AI", "某领导", "搜推"]
 
     def test_replace_dict_excludes_sensitive_term_and_its_misreadings(self, tmp_path):
         import json

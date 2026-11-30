@@ -136,6 +136,8 @@ _META: Dict[str, _Meta] = {
     "meeting-live-assistant": _Meta("meeting", "实时会议参谋", ("asr", "output"),
                                     blocked="实时常驻命令，请在终端运行"),
     # 飞书与 Feed
+    "source-sync": _Meta("feishu", "SOURCE 与 Iris-sync 双向同步（默认只预览）",
+                         ("apply",), heavy=True, confirm=True, exclusive=_KB),
     "feishu-doc-convert": _Meta("feishu", "飞书文档 → 本地 Markdown 归档",
                                 ("url", "from_config", "force", "dry_run"), heavy=True),
     "chat-digest": _Meta("feishu", "聊天记录 AI 提炼",
@@ -365,7 +367,7 @@ def build_catalog(*, refresh: bool = False) -> Dict[str, CommandSpec]:
         raise CatalogError("命令目录映射与 CLI 不一致")
     for name in COMMANDS:
         meta = _META[name]
-        dests = [*meta.args, *_GLOBAL_ARGS]
+        dests = list(meta.args) if name == "source-sync" else [*meta.args, *_GLOBAL_ARGS]
         if set(dests) - actions.keys():
             raise CatalogError(f"{name} 参数映射不存在")
         for _value, _label, action_args, _subject in _ACTIONS.get(name, []):

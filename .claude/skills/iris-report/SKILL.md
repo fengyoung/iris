@@ -143,7 +143,7 @@ python3 scripts/run_cli.py --call-source skill build-biweekly-report --to-source
 
 **4a. 飞书文档（长期唯一载体）**
 
-- 冯扬唯一发布地：docx token `YOUR_BIWEEKLY_DOC_TOKEN`（「OKR双周报-产研线-冯扬」，一人一年度一个文档不换）。
+- 本人唯一发布地：docx token `YOUR_BIWEEKLY_DOC_TOKEN`（「OKR双周报-产研线-本人」，一人一年度一个文档不换）。
 - 每期在「2026 年重点工作」一节之后插入新 H1（新在前）。**锚点必须是该节末块的 block-id，不能是 H1 block-id**。
 - H1 只能是日期区间 `2026.10.19-2026.11.01`（用 `-`，与文档既有格式一致）。
 - **文档版裁剪**：不带 frontmatter、不带 `*时间周期：…*` 行、不带文末 `---` 与 Iris footer、**删除所有 `（来源：…）`**。
@@ -156,9 +156,8 @@ lark-cli docs +update --doc YOUR_BIWEEKLY_DOC_TOKEN --command block_insert_after
 
 **4b. 邮件（按期分发，先建草稿不发送）**
 
-- 主题：`【双周报】-w{NN}-冯扬-{周期结束日}`，日期取周期结束日，不是发送日。
-- To：`team-a@your-company.com`、`team-b@your-company.com`
-- Cc（6 人）：`lijincheng`、`wutingpeng`、`mayue05`、`linzhenying`、`shiyueqi`、`guoyubin`（均为 `@zhuanzhuan.com`）
+- 主题：`【双周报】-w{NN}-本人-{周期结束日}`，日期取周期结束日，不是发送日。
+- To / Cc 与上面的 `YOUR_BIWEEKLY_DOC_TOKEN`：真实值不入仓，记录在本机的 `.claude/skills/iris-report/references/publish-targets.md`（已 gitignore）；发布前先读取该文件，文件缺失时向用户索取，不要猜测。
 - 流程：md → HTML 全文（**无附件**）→ 建草稿 → 用户审阅确认 → 发送 → 查投递状态。
 - **邮件版保留来源**（与文档版相反），正文自带 Iris footer + 签名块，建草稿时加 `--no-signature` 防双签名。
 - 版式以最近一期已发送邮件的 `body_html` 为准（取 SENT 里上期 `【双周报】` 邮件回读）。
@@ -167,10 +166,10 @@ lark-cli docs +update --doc YOUR_BIWEEKLY_DOC_TOKEN --command block_insert_after
 
 ```bash
 lark-cli mail +lint-html --body-file ./output/wNN-mail.html --as user
-lark-cli mail +draft-create --as user --to 'team-a@your-company.com' --to 'team-b@your-company.com' \
-  --cc 'cc1@your-company.com' --cc 'cc2@your-company.com' --cc 'cc3@your-company.com' \
-  --cc 'cc4@your-company.com' --cc 'cc5@your-company.com' --cc 'cc6@your-company.com' \
-  --subject '【双周报】-w44-冯扬-20261101' --body-file ./output/w44-mail.html --no-signature
+lark-cli mail +draft-create --as user \
+  --to 'TO_ADDRESS@your-company.com' \
+  --cc 'CC1@your-company.com' --cc 'CC2@your-company.com' \
+  --subject '【双周报】-wNN-本人-YYYYMMDD' --body-file ./output/wNN-mail.html --no-signature
 lark-cli mail user_mailbox.drafts send --params '{"user_mailbox_id":"me","draft_id":"<id>"}' --as user --yes
 lark-cli mail user_mailbox.messages send_status --params '{"user_mailbox_id":"me","message_id":"<id>"}' --as user
 ```
