@@ -131,6 +131,7 @@ class InterviewWindow(MainWindow):
         super().go_home()
         if self.stack.currentIndex() == 0:
             self.intake_home()
+            self.review_flow.bind(None)
             self.project = None
 
     def build_workspace(self):
@@ -353,7 +354,11 @@ class InterviewWindow(MainWindow):
             p = self.store.add_attachment(p["id"], source, kind="resume", expected_revision=p["revision"])
             p.update(resume=resume, target_job_id=specified, leadership_standard=leadership_standard())
             self.open_project(self.store.save_project(p))
-            self.analyze()
+            # Don't auto-trigger analyze here: show the resume first so the user
+            # can see it and confirm whether they want to run analysis (or add a
+            # job if none exists yet). The match_text area already shows a prompt.
+            if self.catalog.list() and self.preferences.connection_status() == "ready":
+                self.analyze()
 
         def done():
             self.busy_intake = False
@@ -391,11 +396,14 @@ class InterviewWindow(MainWindow):
             return
         try:
             jobs = self.ensure_role()
-            if not jobs or not self.ensure_connection():
-                self.analysis_error("简历已保存。补齐目标岗位或连接模型后可继续分析。")
+            if not jobs:
+                self.analysis_error("请先添加目标岗位，再开始分析。", config_needed=True)
+                return
+            if not self.ensure_connection():
+                self.analysis_error("请连接模型后再分析。", config_needed=True)
                 return
         except Exception as exc:
-            self.analysis_error(str(exc))
+            self.analysis_error(str(exc), config_needed=True)
             return
         project = self.project
         resume = copy.deepcopy(project["resume"])
@@ -445,14 +453,17 @@ class InterviewWindow(MainWindow):
             "正在分析简历…",
             lambda: self.cloud().analyze_resume(resume, jobs, specified),
             ready,
-            self.analysis_error,
+            lambda msg: self.analysis_error(msg, config_needed=False),
             done,
         )
 
-    def analysis_error(self, message):
-        self.match_text.setText(message)
+    def analysis_error(self, message, config_needed=False):
+        if config_needed:
+            self.match_text.setText(message)
+        else:
+            self.match_text.setText("分析未成功，可以直接重试：" + message)
         self.retry_analysis.show()
-        self.statusBar().showMessage("可以重试，不需要重新导入简历")
+        self.statusBar().showMessage("补充配置后可继续分析" if config_needed else "临时错误，可直接重试")
 
     def change_role(self):
         if self.busy_analysis or self.runtime:
@@ -481,23 +492,60 @@ class InterviewWindow(MainWindow):
         source = self.store.attachment_path(p["id"], files[-1]["id"]) if files else None
         dialog = ResumeReviewDialog(source, resume["text"], self)
         if dialog.exec() == QDialog.Accepted and dialog.text() != resume["text"]:
+            from PySide6.QtWidgets import QMessageBox
+
             text = dialog.text()
             resume.update(text=text, blocks=make_blocks(text), verified=True)
             p.update(plan={"questions": []}, match_summary="", match={})
             self.aligned.bind(p)
             if self.save():
-                self.analyze()
+                self.match_text.setText("简历文字已更新，批注已清空。")
+                self.retry_analysis.show()
+                if (
+                    QMessageBox.question(
+                        self,
+                        "重新生成批注",
+                        "是否立即重新分析并生成批注？",
+                    )
+                    == QMessageBox.Yes
+                ):
+                    self.analyze()
 
     def open_settings(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("知遇设置")
-        dialog.resize(700, 360)
+        dialog.resize(700, 420)
         form = QFormLayout(dialog)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        model_button = self.button(
-            "连接或更换模型…", lambda: ConnectionDialog(self.preferences, dialog).exec()
-        )
-        form.addRow("云端模型", model_button)
+
+        # Show current connection status inline so users know state before clicking.
+        status_map = {
+            "ready": ("● 已连接", "color: #2a7d4e;"),
+            "rejected": ("● 密钥被拒绝，需要更新", "color: #c0392b;"),
+            "missing": ("● 未连接", "color: #888;"),
+        }
+        current_state = self.preferences.connection_status()
+        status_text, status_style = status_map.get(current_state, ("● 未知", "color: #888;"))
+        self.conn_status_label = QLabel(status_text)
+        self.conn_status_label.setStyleSheet(status_style)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.conn_status_label, 1)
+        connect_btn = QPushButton("连接或更换模型…")
+
+        def open_connection():
+            result = ConnectionDialog(self.preferences, dialog).exec()
+            if result == QDialog.Accepted:
+                self.settings = self.preferences.load()
+                new_state = self.preferences.connection_status()
+                txt, sty = status_map.get(new_state, ("● 未知", "color: #888;"))
+                self.conn_status_label.setText(txt)
+                self.conn_status_label.setStyleSheet(sty)
+                connect_btn.setText("更换模型…")
+
+        connect_btn.clicked.connect(open_connection)
+        status_row.addWidget(connect_btn)
+        form.addRow("云端模型", status_row)
+
         theme = QComboBox()
         theme.addItem("浅色", "light")
         theme.addItem("深色", "dark")

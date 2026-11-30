@@ -54,12 +54,8 @@ class FakeService:
 def test_import_resume_end_capture_and_reopen(qt_application_lifetime, tmp_path, monkeypatch, specified):
     w = InterviewWindow(tmp_path / "user")
     service = FakeService()
-    connected = []
-    monkeypatch.setattr(w.preferences, "connection_status", lambda: "ready" if connected else "missing")
-    monkeypatch.setattr(
-        "iris_interview.simple_ui.ConnectionDialog.exec",
-        lambda self: connected.append(True) or QDialog.Accepted,
-    )
+    # Connection is already ready when the user drags in the resume.
+    monkeypatch.setattr(w.preferences, "connection_status", lambda: "ready")
     monkeypatch.setattr(w, "cloud", lambda: service)
     role = w.catalog.save({"name": "产品工程", "jd": "能设计并验证方案"})
     w.refresh_roles()
@@ -70,7 +66,8 @@ def test_import_resume_end_capture_and_reopen(qt_application_lifetime, tmp_path,
     monkeypatch.setattr(w, "error", errors.append)
     w.import_path(str(file))
     until(lambda: not w.tasks)
-    assert not errors and connected == [True]
+    # With job + ready connection, analysis auto-starts; no dialog should have appeared.
+    assert not errors
     assert service.analyses == [role["id"] if specified else None]
     p = w.project
     assert p["resume"]["text"] == file.read_text() and len(p["plan"]["questions"]) == 3
@@ -90,7 +87,7 @@ def test_import_resume_end_capture_and_reopen(qt_application_lifetime, tmp_path,
     w.go_home()
     w.import_path(str(file))
     until(lambda: not w.tasks)
-    assert len(connected) == 1 and len(w.store.list_projects()) == 2 and not errors
+    assert len(w.store.list_projects()) == 2 and not errors
     pid = saved["id"]
     w.close()
     reopened = InterviewWindow(tmp_path / "user")
@@ -99,18 +96,54 @@ def test_import_resume_end_capture_and_reopen(qt_application_lifetime, tmp_path,
     reopened.close()
 
 
+def test_import_without_connection_saves_resume_then_analyze_triggers_dialog(
+    qt_application_lifetime, tmp_path, monkeypatch
+):
+    """Resume is saved even when model is not connected; analysis only runs on explicit action."""
+    w = InterviewWindow(tmp_path / "user")
+    service = FakeService()
+    connected = []
+    monkeypatch.setattr(w.preferences, "connection_status", lambda: "ready" if connected else "missing")
+    monkeypatch.setattr(
+        "iris_interview.simple_ui.ConnectionDialog.exec",
+        lambda self: connected.append(True) or QDialog.Accepted,
+    )
+    monkeypatch.setattr(w, "cloud", lambda: service)
+    w.catalog.save({"name": "产品工程", "jd": "能设计并验证方案"})
+    w.refresh_roles()
+    file = tmp_path / "合成简历.txt"
+    file.write_text("进行了两次项目迭代。\n\n设计了评估方法。")
+    errors = []
+    monkeypatch.setattr(w, "error", errors.append)
+    # Import while disconnected: resume should be saved, no dialog, no analysis.
+    w.import_path(str(file))
+    until(lambda: not w.tasks)
+    assert not errors and not connected and not service.analyses
+    assert w.project["resume"]["text"] == file.read_text()
+    # User explicitly triggers analysis; that is when the connection dialog appears.
+    w.analyze()
+    until(lambda: not w.tasks)
+    assert connected == [True] and service.analyses and not errors
+    w.close()
+
+
 def test_cancel_connection_keeps_resume_then_retry(qt_application_lifetime, tmp_path, monkeypatch):
     w = InterviewWindow(tmp_path / "user")
     svc = FakeService()
+    # connection_status missing means import_path will not auto-trigger analysis
+    monkeypatch.setattr(w.preferences, "connection_status", lambda: "missing")
     monkeypatch.setattr(w, "cloud", lambda: svc)
     monkeypatch.setattr(w, "ensure_connection", lambda: False)
     w.catalog.save({"name": "合成岗位", "jd": "要求"})
+    w.refresh_roles()
     source = tmp_path / "demo.md"
     source.write_text("项目内容")
     w.import_path(str(source))
     until(lambda: not w.tasks)
     pid = w.project["id"]
     assert w.store.get_project(pid)["resume"]["text"] == "项目内容" and not svc.analyses
+    # simulate connection becoming available and user retrying analysis explicitly
+    monkeypatch.setattr(w.preferences, "connection_status", lambda: "ready")
     monkeypatch.setattr(w, "ensure_connection", lambda: True)
     w.analyze()
     until(lambda: not w.tasks)

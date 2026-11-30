@@ -106,15 +106,30 @@ class AnnotationReader(QWidget):
         self.scroll.verticalScrollBar().setValue(offset)
 
     def _annotations(self, block_ids):
-        by_block = {}
-        count = 0
-        for question in self.project.get("plan", {}).get("questions", []):
-            if question.get("block_id") not in block_ids or not question.get("text", "").strip():
-                continue
-            by_block.setdefault(question["block_id"], []).append(question)
-            count += 1
-            if count == 5:
-                break
+        """Distribute up to 5 questions across blocks: first pass one per block,
+        second pass fills remaining slots, so every block gets at least one question
+        before any block gets a second.
+        """
+        eligible = [
+            q
+            for q in self.project.get("plan", {}).get("questions", [])
+            if q.get("block_id") in block_ids and q.get("text", "").strip()
+        ]
+        # Preserve per-block order; deduplicate block slots across two rounds.
+        seen_first: dict[str, bool] = {}
+        first_round: list = []
+        second_round: list = []
+        for q in eligible:
+            bid = q["block_id"]
+            if bid not in seen_first:
+                seen_first[bid] = True
+                first_round.append(q)
+            else:
+                second_round.append(q)
+        selected = (first_round + second_round)[:5]
+        by_block: dict[str, list] = {}
+        for q in selected:
+            by_block.setdefault(q["block_id"], []).append(q)
         return by_block
 
     def _row(self, block, questions):

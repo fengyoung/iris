@@ -1,6 +1,6 @@
 # 知遇 · Iris-interview
 
-个人使用的 macOS 面试工作台，版本 0.2.0 开发预览。更新说明见 [CHANGELOG.md](CHANGELOG.md)。
+个人使用的 macOS 面试工作台，版本 0.2.1 开发预览。更新说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 环境
 
