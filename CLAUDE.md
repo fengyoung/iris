@@ -1,4 +1,4 @@
-# Iris 3.50.0 — 项目执行说明
+# Iris 3.51.0 — 项目执行说明
 
 > 工作知识助手，个人知识库（Obsidian Wiki）+ 飞书团队知识库集成。
 > 逐版变更记录与版本历史统一归档于 [CHANGELOG.md](CHANGELOG.md)；本文件只承载现行架构 / 配置 / 约定。
@@ -9,7 +9,7 @@
 
 **当前规模**：~57,180 行 / 255 个源码文件 / 31 模块 · CLI 78 命令 · 测试 4,756（pytest 全量）· 覆盖率 76.89%（`fail_under` 65，13 个关键模块另有独立门禁）· Ruff、mypy（含显式兼容边界）、AST 安全扫描与 SPDX SBOM 门禁通过 · 12 个项目级 Skill · Wiki 231 页 · 知识图谱节点 231 / 关系边 2,766 · 数据源 1,041 文档 / 7,979 Chunk（text-embedding-v3 / 1,024 维）
 
-**最新版本**（v3.50.0）：扩展 SOURCE↔飞书同步保真能力，并新增知识库首页同步看板。详细变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+**最新版本**（v3.51.0）：招聘评估转为服务编排，PDF 简历支持关键问题批注。详细变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 **关键路径**：
 
@@ -93,7 +93,7 @@ PDF=PyMuPDF 提取+渲染；DOCX=python-docx 段落+表格；VIDEO=ffmpeg 抽帧
 
 | 层 | 位置 | 当前值 | 含义 |
 |------|------|:---:|------|
-| **产品版本** | `pyproject.toml` | 3.50.0 | 软件发布版本 |
+| **产品版本** | `pyproject.toml` | 3.51.0 | 软件发布版本 |
 | **协议版本** | `src/iris/__init__.py` | 3.28 | CLI 命令集 / agent-spec 格式 |
 | **数据版本** | `config/*.json` | app 3.8（其余独立演进） | 配置文件 Schema |
 
