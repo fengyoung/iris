@@ -1,4 +1,4 @@
-# Iris 3.49.0 — 项目执行说明
+# Iris 3.50.0 — 项目执行说明
 
 > 工作知识助手，个人知识库（Obsidian Wiki）+ 飞书团队知识库集成。
 > 逐版变更记录与版本历史统一归档于 [CHANGELOG.md](CHANGELOG.md)；本文件只承载现行架构 / 配置 / 约定。
@@ -7,9 +7,9 @@
 
 ## 项目概览
 
-**当前规模**：~52,600 行 / 236 个源码文件 / 30 模块 · CLI 78 命令 · 测试 4,483（pytest 全量）· 覆盖率 75.72%（`fail_under` 65，13 个关键模块另有独立门禁）· Ruff、mypy（含显式兼容边界）、AST 安全扫描与 SPDX SBOM 门禁通过 · 12 个项目级 Skill · Wiki 231 页 · 知识图谱节点 231 / 关系边 2,766 · 数据源 1,041 文档 / 7,979 Chunk（text-embedding-v3 / 1,024 维）
+**当前规模**：~57,180 行 / 255 个源码文件 / 31 模块 · CLI 78 命令 · 测试 4,756（pytest 全量）· 覆盖率 76.89%（`fail_under` 65，13 个关键模块另有独立门禁）· Ruff、mypy（含显式兼容边界）、AST 安全扫描与 SPDX SBOM 门禁通过 · 12 个项目级 Skill · Wiki 231 页 · 知识图谱节点 231 / 关系边 2,766 · 数据源 1,041 文档 / 7,979 Chunk（text-embedding-v3 / 1,024 维）
 
-**最新版本**（v3.49.0）：增强 ASR 校正，并修正周报筛选与决策复核。详细变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+**最新版本**（v3.50.0）：扩展 SOURCE↔飞书同步保真能力，并新增知识库首页同步看板。详细变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 **关键路径**：
 
@@ -93,7 +93,7 @@ PDF=PyMuPDF 提取+渲染；DOCX=python-docx 段落+表格；VIDEO=ffmpeg 抽帧
 
 | 层 | 位置 | 当前值 | 含义 |
 |------|------|:---:|------|
-| **产品版本** | `pyproject.toml` | 3.49.0 | 软件发布版本 |
+| **产品版本** | `pyproject.toml` | 3.50.0 | 软件发布版本 |
 | **协议版本** | `src/iris/__init__.py` | 3.28 | CLI 命令集 / agent-spec 格式 |
 | **数据版本** | `config/*.json` | app 3.8（其余独立演进） | 配置文件 Schema |
 
@@ -134,10 +134,10 @@ Python 3.11+ · LLM API 双协议（OpenAI 兼容 / Anthropic Messages，经 zz_
 
 ```
 iris3/
-├── src/iris/          # 30 模块（config/llm/core/memory/qa/ingest/retrieval/wiki/...）
+├── src/iris/          # 31 模块（config/llm/core/memory/qa/ingest/retrieval/wiki/...）
 ├── scripts/           # CLI 入口 + 委托脚本
 ├── templates/         # Prompt / Wiki 模板
-├── tests/             # 4,483 用例（pytest 全量）
+├── tests/             # 4,756 用例（pytest 全量）
 ├── config/            # *.json gitignored，*.example 版本控制
 ├── data/              # 运行时数据（全 gitignore）
 ├── .claude/skills/    # 项目级 Skill 真身（12 个，CC 原生读取）
@@ -146,7 +146,7 @@ iris3/
 └── memory/            # Claude 工作记忆
 ```
 
-**src/iris 30 模块**：`config` · `llm` · `core` · `memory`（6 子模块）· `qa` · `ingest` · `retrieval` · `wiki`（最大模块，含 ASR 17 子模块）· `feed`（飞书聊天简报，11 文件）· `analysis` · `evaluation` · `complex_input` · `output` · `assistant`（实时会议参谋，14 文件）· `games`（谁是卧底）· `decisions`（决策库）· `briefing`（会前情报包）· `signals`（主动信号）· `okr_evidence`（OKR 证据）· `intelligence`（共享底座）· `app/cli`（78 命令）· `app/transcribe_meeting` · `feishu` · `utils` · `trello` · `taskpanel`（11 文件）
+**src/iris 31 模块**：`config` · `llm` · `core` · `memory`（6 子模块）· `qa` · `ingest` · `retrieval` · `wiki`（最大模块，含 ASR 17 子模块）· `feed`（飞书聊天简报，11 文件）· `analysis` · `evaluation` · `complex_input` · `output` · `assistant`（实时会议参谋，14 文件）· `games`（谁是卧底）· `decisions`（决策库）· `briefing`（会前情报包）· `signals`（主动信号）· `okr_evidence`（OKR 证据）· `intelligence`（共享底座）· `app/cli`（78 命令）· `app/transcribe_meeting` · `feishu` · `utils` · `trello` · `taskpanel`（11 文件）· `source_sync`（SOURCE↔飞书同步）
 
 ---
 
