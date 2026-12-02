@@ -272,6 +272,10 @@ class FeishuRemote:
             raise RemoteError('飞书文档版本已变化，停止该篇同步')
         return snapshot
 
+    def whiteboard_snapshot(self, token: str) -> bytes:
+        """Render a board to PNG for documents that cannot clone it as a block."""
+        return self._wire.download_whiteboard(_token(token))
+
     def read(self, entry: RemoteEntry) -> codec.Document:
         return self._wire.decode(self._verify(entry))
 

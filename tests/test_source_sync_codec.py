@@ -6,6 +6,9 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from iris.core.exceptions import SensitiveDocumentError
+from iris.source_sync.storage import check_title
+
 from iris.source_sync.codec import (
     CodecError,
     Document,
@@ -66,6 +69,15 @@ def test_prose_numbers_do_not_become_lists(mark):
     assert f'2\\{mark} **下一项**' in doc.markdown
     assert '2. 真正的列表' in doc.markdown
     assert equivalent(roundtrip(doc), doc)
+
+
+def test_legacy_export_title_retains_text_and_sensitive_guard():
+    assert write_xml(Document('<title>标题 &amp; 说明</title>\n'), lambda *_: '') == '<h1>标题 &amp; 说明</h1>'
+    for prefix in ('', '正文\n\n'):
+        with pytest.raises(SensitiveDocumentError):
+            validate_document(Document(prefix + '<title>&#35843;薪方案</title>\n'))
+    with pytest.raises(SensitiveDocumentError):
+        check_title('<title>调薪方案</title>\n')
 
 
 def test_mixed_doc_roundtrip(vault):
@@ -155,7 +167,6 @@ def test_no_download_or_upload_in_fenced_or_inline_code(vault):
         '<source token="private"/>',
         '<img href="file:///home"/>',
         '<p align="right">对齐</p>',
-        "<p>before<u>text</u>after</p>",
         "<figure><p>lost</p></figure>",
         '<!DOCTYPE x [<!ENTITY a "x">]><p>&a;</p>',
         "<p>truncated",
@@ -252,3 +263,20 @@ def test_invalid_image_stage_path_and_bytes():
         read_xml('<img token="a"/>', lambda _: b"<svg/>")
     with pytest.raises(CodecError):
         validate_document(Document(doc.markdown, {KEY: JPG}))
+
+
+def test_underline_span_round_trips_and_legacy_spacer_becomes_empty_paragraph():
+    doc = Document("前置<u>重点</u>后置\n\n</br>\n\n尾部\n")
+    xml = write_xml(doc, lambda *_: "")
+    assert "<u>重点</u>" in xml
+    assert "<p />" in xml or "<p></p>" in xml
+    assert equivalent(doc, read_xml(xml, lambda _: b""))
+
+
+def test_paragraph_text_starting_with_block_syntax_is_escaped_on_decode():
+    # A Feishu paragraph may contain text that Markdown would re-read as a
+    # different block; the decoder escapes exactly that leading marker.
+    doc = read_xml("<p>- 破折号开头的续段</p><p>::: 冒号开头的续段</p>", lambda _: b"")
+    assert "\\- 破折号开头的续段" in doc.markdown
+    assert "\\::: 冒号开头的续段" in doc.markdown
+    assert equivalent(doc, read_xml(write_xml(doc, lambda *_: ""), lambda _: b""))

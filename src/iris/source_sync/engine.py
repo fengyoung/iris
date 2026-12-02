@@ -147,7 +147,10 @@ class _Pass:
         target = beneath(self.cfg.source_root, path)
         root = next(r for r in self.cfg.allowlist if in_scope(path, (r,)))
         doc = codec.load_document(
-            target, self.cfg.source_root / root, self.cfg.pic_root
+            target,
+            self.cfg.source_root / root,
+            self.cfg.pic_root,
+            whiteboard_snapshot=getattr(self.remote, "whiteboard_snapshot", None),
         )
         check_title(doc.markdown)
         injected = self.state["entries"].get(path, {}).get("import_fields", {})
@@ -510,6 +513,7 @@ def run_sync(
     resolve_remote: str | None = None,
     allow_bootstrap: bool = True,
     migrate_import: str | None = None,
+    homepage_only: bool = False,
 ) -> dict[str, Any]:
     """Default preview never writes either endpoint or its sync baseline."""
     if not config.enabled:
@@ -530,6 +534,14 @@ def run_sync(
     statefile = manifest_path(config.state_dir, config.source_root, config.space_id)
     with FileLock(statefile, blocking=False) if apply else nullcontext():
         state = read_manifest(statefile)
+        if homepage_only:
+            if resolution or migrate_import:
+                raise IrisValueError('首页操作不能与文档裁决或迁移同时执行')
+            from .homepage import refresh
+            home = refresh(config, state, initialize=not bool(state.get('homepage')), preview=not apply)
+            if apply:
+                atomic_write_json(statefile, state)
+            return {'mode': 'homepage', 'apply': apply, 'counts': {}, 'items': [], 'homepage': home}
         sync = _Pass(
             config,
             FeishuRemote(config.space_id, config.allowlist),
@@ -564,9 +576,20 @@ def run_sync(
             ):
                 state["roots"].append(r)
                 sync.save()
-        return {
+        report: dict[str, Any] = {
             "mode": "bootstrap" if new else "incremental",
             "apply": apply,
             "items": sync.results,
             "counts": dict(Counter(i["action"] for i in sync.results)),
         }
+        if apply and config.homepage_url:
+            from .homepage import now, refresh, sync_summary
+            direction = ('本地 → 飞书' if resolve_local else '飞书 → 本地' if resolve_remote else '双向')
+            state['last_sync'] = sync_summary(report, state, now(), direction)
+            sync.save()  # durable even if the subsequent overview refresh fails
+            try:
+                report['homepage'] = refresh(config, state)
+                sync.save()
+            except (RuntimeError, OSError, ValueError) as exc:
+                report['homepage'] = {'status': 'error', 'detail': str(exc)}
+        return report

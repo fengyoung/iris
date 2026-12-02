@@ -9,6 +9,7 @@ import re
 import tempfile
 import unicodedata
 from pathlib import Path
+from html import unescape
 from typing import Any
 
 from iris.core.exceptions import IrisValueError, SensitiveDocumentError
@@ -42,7 +43,12 @@ def check_title(markdown: str) -> None:
     title = fields.get('title', '')
     first = body.lstrip().split("\n", 1)[0]
     h1 = re.match(r"^#\s+(.+?)\s*#*$", first)
-    if is_sensitive_title(title) or (h1 and is_sensitive_title(h1.group(1))):
+    legacy_title = re.match(r"^<title>([^<>]+)</title>$", first.strip())
+    if (
+        is_sensitive_title(title)
+        or (h1 and is_sensitive_title(h1.group(1)))
+        or (legacy_title and is_sensitive_title(unescape(legacy_title.group(1))))
+    ):
         raise SensitiveDocumentError("文档标题命中敏感文档规则，禁止同步")
 
 

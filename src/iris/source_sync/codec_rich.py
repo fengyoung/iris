@@ -55,6 +55,17 @@ def _safe_cite(el: ET.Element) -> None:
         raise CodecError("无效的引用标题")
 
 
+def validate_doc_cite(el: ET.Element, *, wire: bool) -> ET.Element:
+    """Clone a document-reference run, discarding only verified wire IDs."""
+    attrs = {k: v for k, v in el.attrib.items() if not (wire and k in {"id", "block-id"})}
+    if el.tag != "cite" or len(el) or el.text:
+        raise CodecError("文档引用包含不支持的内容")
+    copy = ET.Element("cite", dict(sorted(attrs.items())))
+    copy.tail = el.tail
+    _safe_cite(copy)
+    return copy
+
+
 def _safe_callout(el: ET.Element) -> None:
     if len(el) and any(n.tag == "callout" for n in list(el.iter())[1:]):
         raise CodecError("不接受嵌套提示块")
@@ -69,9 +80,9 @@ def _safe_callout(el: ET.Element) -> None:
         if name not in attrs:
             continue
         pat = (
-            rf"(?:gray|(?:light|medium)-{_COLOR})"
+            rf"(?:gray|(?:light|medium)-{_COLOR}|rgb\([0-9]{{1,3}}, ?[0-9]{{1,3}}, ?[0-9]{{1,3}}\))"
             if name == "background-color"
-            else _COLOR
+            else rf"(?:{_COLOR}|rgb\([0-9]{{1,3}}, ?[0-9]{{1,3}}, ?[0-9]{{1,3}}\))"
         )
         if not re.fullmatch(pat, attrs[name]):
             raise CodecError("提示块的颜色不能按原值写回")

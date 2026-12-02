@@ -20,6 +20,7 @@ def add_sync_options(parser: ArgumentParser) -> None:
     parser.add_argument("--watch", action="store_true", help="source-sync 持续追平（需手动铺设并加 --apply）")
     parser.add_argument("--no-bootstrap", action="store_true", help="source-sync 禁止首次铺设，用于自动追平")
     resolution = parser.add_mutually_exclusive_group()
+    resolution.add_argument('--homepage-only', action='store_true', help='只盘点/刷新已配置的首页，不同步文档')
     resolution.add_argument("--migrate-import", metavar="PATH", help="规范化一篇已拉回的本地文档（默认预览）")
     resolution.add_argument("--resolve-local", metavar="PATH", help="source-sync 使用该冲突文档的本地版本，需 --apply")
     resolution.add_argument("--resolve-remote", metavar="PATH", help="source-sync 使用该冲突文档的飞书版本，需 --apply")
@@ -38,6 +39,8 @@ def build_sync_parser() -> ArgumentParser:
 
 
 def _validate(args: Namespace, cfg: SyncConfig) -> None:
+    if args.watch and args.homepage_only:
+        raise ConfigError('首页单次维护不可与 --watch 合用')
     if args.apply and args.dry_run:
         raise ConfigError("--apply 与 --dry-run 互斥")
     if args.watch and (not args.apply or args.poll_interval < 30):
@@ -57,6 +60,8 @@ def _validate(args: Namespace, cfg: SyncConfig) -> None:
 def _run_pass(cfg: SyncConfig, args: Namespace) -> dict[str, Any]:
     from iris.source_sync.engine import run_sync
 
+    if args.homepage_only:
+        return run_sync(cfg, apply=args.apply, homepage_only=True)
     if args.migrate_import:
         return run_sync(cfg, apply=args.apply, migrate_import=args.migrate_import)
     return run_sync(cfg, apply=args.apply, resolve_local=args.resolve_local,
@@ -80,7 +85,8 @@ def handle_source_sync(args: Namespace, bundle: Any, logger: Any) -> int:
             manager = TaskReporter(args.command, data_root=root / "data") if args.apply else nullcontext()
             with manager as task:
                 report = _run_pass(initial, args)
-                failed = bool(report["counts"].get("error"))
+                home = report.get('homepage', {})
+                failed = bool(report['counts'].get('error') or home.get('status') == 'error' or home.get('inventory_error'))
                 if failed and task:
                     task.mark_failed("部分同步项失败，见本轮 CLI 输出")
             _emit_output(args.command, report, pretty=args.pretty)

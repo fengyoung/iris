@@ -21,7 +21,7 @@ MAX_TEXT = 4 * 1024 * 1024
 PREFIX = "iris-image:"
 _FRONT = re.compile(r"\A---\n.*?\n(?:---|\.\.\.)(?:\n|$)", re.DOTALL)
 _IMAGE = re.compile(
-    r"(?P<space> *)(?:!\[\[(?P<wiki>[^\[\]|\n]+)\]\]|!\[(?P<alt>[^\[\]\\\n]*)\]\((?:<(?P<angle>[^<>\n]+)>|(?P<url>[^()\s]+))\))(?P<trail>[ \t]*)"
+    r"(?P<space> *(?:>[ \t]*)*)(?:!\[\[(?P<wiki>[^\[\]|\n]+)(?:\|(?P<size>[1-9][0-9]{0,5}(?:x[1-9][0-9]{0,5})?))?\]\]|!\[(?P<alt>[^\[\]\\\n]*)\]\((?:<(?P<angle>[^<>\n]+)>|(?P<url>[^()\s]+))\))(?P<trail>[ \t]*)"
 )
 
 
@@ -37,6 +37,7 @@ class Document:
     _original: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _origin: Path | None = field(default=None, repr=False, compare=False)
     whiteboard_snapshots: bool = False
+    _scope: Path | None = field(default=None, repr=False, compare=False)
 
     def digest(self) -> str:
         # Every image reference is content-addressed (including repeated placements).
@@ -120,35 +121,65 @@ def _safe_path(path: Path, root: Path) -> Path:
     return path
 
 
-def _resolve_ref(ref: str, md: Path, pic: Path) -> Path:
+def _ref_candidates(ref: Path, md: Path, pic: Path) -> list[Path]:
+    # Obsidian can emit vault-relative paths beginning with the configured
+    # workspace's name (e.g. IRIS-3/Pic/...). Anchor that spelling at Pic itself.
+    if ref.parts[:2] == (pic.parent.name, pic.name):
+        return [pic.joinpath(*ref.parts[2:])]
+    if ref.parts[0] == pic.name:
+        return [pic.joinpath(*ref.parts[1:])]
+    if ".." in ref.parts:
+        return [md.parent / ref]
+    paths = [md.parent / ref, pic / ref]
+    if len(ref.parts) == 1:
+        paths.append(pic / md.stem / ref)
+    return paths
+
+
+def _resolve_ref(ref: str, md: Path, pic: Path, scope: Path) -> Path:
     ref = unquote(ref)
     if (
-        re.search(r"[\x00-\x1f\\:#?]", ref)
+        re.search(r"[\x00-\x1f\x7f\\:#?]", ref)
         or Path(ref).is_absolute()
         or ref.startswith("~")
     ):
         raise CodecError("仅支持白名单位置内的本地图片")
-    if Path(ref).suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+    path = Path(ref)
+    if path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
         raise CodecError("不支持附件或此种图片格式")
-    # Resolve explicit ../ references before normalization: refuse symlink/.. hops.
-    paths = [md.parent / ref, pic.parent / ref, pic / ref]
-    matches = set()
-    for candidate in paths:
+    if any(part.startswith(".") and part != ".." for part in path.parts):
+        raise CodecError("禁止读取或写入隐藏路径")
+    if ".." in path.parts and path.parts[:2] == (pic.parent.name, pic.name):
+        raise CodecError("仓库相对图片路径不能包含上级路径")
+    if ".." in path.parts and path.parts[0] == pic.name:
+        raise CodecError("Pic 相对图片路径不能包含上级路径")
+    matches: set[Path] = set()
+    admitted = False
+    for candidate in _ref_candidates(path, md, pic):
         normalized = Path(os.path.normpath(candidate.absolute()))
-        roots = [
-            r
-            for r in (pic.absolute(), md.absolute().parent)
-            if normalized.is_relative_to(r)
-        ]
-        if not roots or not normalized.exists():
+        root = next(
+            (
+                r
+                for r in (pic.absolute(), scope.absolute())
+                if normalized.is_relative_to(r)
+            ),
+            None,
+        )
+        if root is None:
             continue
-        if any(
-            p.is_symlink() for p in (candidate, *candidate.parents) if p != p.parent
-        ):
+        admitted = True
+        # Refuse symlink/.. hops and validate the normalized path again before reading.
+        if any(p.is_symlink() for p in (candidate, *candidate.parents)):
             raise CodecError("禁止通过符号链接读取图片")
-        matches.add(_safe_path(normalized, roots[0]))
+        safe = _safe_path(normalized, root)
+        if safe.is_file():
+            matches.add(safe)
+    if not admitted:
+        raise CodecError("图片路径不在当前同步白名单或 Pic 内")
+    if not matches:
+        raise CodecError("图片文件不存在（未在当前白名单或 Pic 的明确位置找到）")
     if len(matches) != 1:
-        raise CodecError("图片缺失、不在允许目录内或引用不唯一")
+        raise CodecError("图片引用不唯一：发现多个符合的本地文件")
     return matches.pop()
 
 
@@ -172,24 +203,102 @@ def _image_lines(text: str, change: Callable[[re.Match[str]], str]) -> str:
     return (front + "\n" if front else "") + "".join(lines)
 
 
-def load_document(path: Path, source_root: Path, pic_root: Path) -> Document:
+_WHITEBOARD_LINE = re.compile(
+    r'(?P<space> *)(?:<whiteboard\s+token="(?P<token>[A-Za-z0-9_-]{1,256})"\s*(?:/>|></whiteboard>))\s*$',
+    re.MULTILINE,
+)
+
+
+def load_document(
+    path: Path,
+    source_root: Path,
+    pic_root: Path,
+    *,
+    whiteboard_snapshot: Callable[[str], bytes] | None = None,
+) -> Document:
     path = _safe_path(path, source_root)
     try:
         text = _bounded_read(path, MAX_TEXT).decode("utf-8").replace("\r\n", "\n")
     except UnicodeError as exc:
         raise CodecError("Markdown 不是 UTF-8") from exc
-    doc = Document("", _origin=path)
+    doc = Document("", _origin=path, _scope=source_root.absolute())
 
     def resolve(m: re.Match[str]) -> str:
         ref = m["wiki"] or m["angle"] or m["url"]
-        data = _bounded_read(_resolve_ref(ref, path, pic_root), MAX_IMAGE)
+        data = _bounded_read(_resolve_ref(ref, path, pic_root, source_root), MAX_IMAGE)
         key = add_image(doc.images, data)
-        canonical = f"![{m['alt'] or ''}]({PREFIX}{key})"
-        doc._original[canonical] = m.group().strip()
+        alt = f"|{m['size']}" if m["size"] else m["alt"] or ""
+        canonical = f"![{alt}]({PREFIX}{key})"
+        doc._original[canonical] = m.group().removeprefix(m["space"]).strip()
         return canonical
 
+    text = _grid_images(_normalize_grids(text), resolve)
     doc.markdown = _image_lines(text, resolve)
+    if whiteboard_snapshot is not None:
+        doc.markdown = _materialize_whiteboards(doc, whiteboard_snapshot)
     return doc
+
+
+# Exported grids may be indented; an indented <grid> is otherwise read as code.
+_GRID_BLOCK = re.compile(r"[ \t]*<grid>[\s\S]*?</grid>")
+_COLUMN = re.compile(r'(<column\s+width-ratio\s*=\s*"[0-9.]+"\s*>)'
+                     r"([\s\S]*?)"
+                     r"(</column>)")
+
+
+BLANK_IN_GRID = "<!--iris-blank-->"
+
+
+def _normalize_grids(text: str) -> str:
+    """Keep an exported grid in one HTML block.
+
+    Markdown ends an HTML block at the first blank line, which would split a
+    grid that contains blank lines between its columns. The blanks are marked
+    here and restored when the grid is projected to Feishu blocks.
+    """
+
+    def swap(match: re.Match[str]) -> str:
+        block = match.group().lstrip(" \t")
+        lines = [BLANK_IN_GRID if not line.strip() else line.strip(" \t")
+                 for line in block.splitlines()]
+        # A trailing blank line keeps the following paragraph out of this block.
+        return "\n".join(lines) + "\n"
+
+    return _GRID_BLOCK.sub(swap, text)
+
+
+def _grid_images(text: str, change: Callable[[re.Match[str]], str]) -> str:
+    """Resolve embeds written inside a column, which Markdown parses as raw HTML.
+
+    The grid body is ordinary Markdown on its own lines, so the same per-line
+    embed resolution applies; only the block container is HTML.
+    """
+
+    def column(match: re.Match[str]) -> str:
+        return match.group(1) + _image_lines(match.group(2), change) + match.group(3)
+
+    def swap(match: re.Match[str]) -> str:
+        # Keep the block at column zero so Markdown reads it as HTML, not code.
+        return _COLUMN.sub(column, match.group().lstrip(" \t"))
+
+    return _GRID_BLOCK.sub(swap, text)
+
+
+def _materialize_whiteboards(doc: Document, fetch: Callable[[str], bytes]) -> str:
+    """Replace a Feishu board reference with its PNG snapshot.
+
+    The service cannot clone a board that belongs to another document, so the
+    only faithful representation left is the board's rendered snapshot. The
+    reference itself stays in the local source; only the uploaded document
+    carries the image.
+    """
+
+    def swap(match: re.Match[str]) -> str:
+        data = fetch(match["token"])
+        key = add_image(doc.images, data)
+        return match["space"] + f"![飞书画板快照]({PREFIX}{key})"
+
+    return _WHITEBOARD_LINE.sub(swap, doc.markdown)
 
 
 def render_local(
@@ -213,11 +322,11 @@ def render_local(
         if sha256(data).hexdigest() != key:
             raise CodecError("图片校验失败")
         original = (
-            previous._original.get(m.group().strip())
+            previous._original.get(m.group().removeprefix(m["space"]).strip())
             if previous and previous._origin == path.absolute()
             else None
         )
-        if original:
+        if original and previous and previous._scope is not None:
             # A sibling process could have removed/replaced the old reference
             # since load_document. Never restore a dangling or stale embed.
             old = _IMAGE.fullmatch(original)
@@ -225,7 +334,10 @@ def render_local(
             ref = old["wiki"] or old["angle"] or old["url"]
             try:
                 still_valid = (
-                    _bounded_read(_resolve_ref(ref, path, pic_root), MAX_IMAGE) == data
+                    _bounded_read(
+                        _resolve_ref(ref, path, pic_root, previous._scope), MAX_IMAGE
+                    )
+                    == data
                 )
             except CodecError:
                 still_valid = False

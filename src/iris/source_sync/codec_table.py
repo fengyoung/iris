@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from xml.etree import ElementTree as ET
 
 from markdown_it.token import Token
@@ -80,9 +81,172 @@ def normalize_wire_defaults(table: ET.Element) -> None:
                 del cell.attrib["vertical-align"]
 
 
+def _flatten_list_paragraphs(root: ET.Element) -> None:
+    """Mirror the service's merge of <li> paragraph children into inline runs.
+
+    Feishu stores a list item's continuation paragraphs as plain inline text
+    joined without a separator, so a written document can never be read back in
+    the paragraph form it was sent. All text and inline styling is preserved;
+    only the extra line breaks inside a single list item are not. Comparison
+    folds both sides into that stored form instead of rejecting the write.
+    """
+    for item in root.iter("li"):
+        rebuilt: list[ET.Element] = []
+        changed = False
+        for child in list(item):
+            if child.tag != "p":
+                rebuilt.append(child)
+                continue
+            changed = True
+            moved = list(child)
+            if child.text:
+                if rebuilt:
+                    rebuilt[-1].tail = (rebuilt[-1].tail or "") + child.text
+                elif item.text:
+                    item.text += child.text
+                else:
+                    item.text = child.text
+            for inline in moved:
+                child.remove(inline)
+            if moved and child.tail:
+                moved[-1].tail = (moved[-1].tail or "") + child.tail
+            elif child.tail:
+                if rebuilt:
+                    rebuilt[-1].tail = (rebuilt[-1].tail or "") + child.tail
+                else:
+                    item.text = (item.text or "") + child.tail
+            rebuilt.extend(moved)
+        if changed:
+            item[:] = rebuilt
+
+
+_STYLE_RUNS = frozenset({"b", "strong", "em", "i", "u", "del", "s", "span"})
+
+
+def _merge_style_runs(root: ET.Element) -> None:
+    """Fold adjacent same-style text runs the way the service stores them.
+
+    Feishu merges neighbouring inline spans that carry identical styling into a
+    single run, and the whitespace that separated them is not stored. Everything
+    else is preserved: only childless runs with identical tag and attributes are
+    folded, and a gap holding real text keeps them apart.
+    """
+    for parent in root.iter():
+        merged: list[ET.Element] = []
+        for child in list(parent):
+            previous = merged[-1] if merged else None
+            if (
+                previous is not None
+                and child.tag in _STYLE_RUNS
+                and previous.tag == child.tag
+                and previous.attrib == child.attrib
+                and not len(previous)
+                and not len(child)
+                and not (previous.tail or "").strip()
+            ):
+                previous.text = (previous.text or "") + (child.text or "")
+                previous.tail = child.tail
+                continue
+            merged.append(child)
+        if len(merged) != len(parent):
+            parent[:] = merged
+
+
+def _normalize_wire_layout(root: ET.Element) -> None:
+    """Feishu rewrites ratio precision and re-issues embedded object tokens."""
+    for column in root.iter("column"):
+        ratio = column.get("width-ratio")
+        if ratio is not None:
+            try:
+                column.set("width-ratio", f"{float(ratio):.6f}")
+            except ValueError as exc:
+                raise CodecError("分栏宽度比例不是数字") from exc
+    # A sheet embed is copied by the service, so its identifiers never survive.
+    # Presence and order are still compared through the block itself.
+    for sheet in root.iter("sheet"):
+        sheet.attrib.clear()
+
+
+_STYLE_TAGS = ("b", "em", "u", "del", "code")
+_INLINE_PARENTS = ("p", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "li")
+
+
+def _char_styles(el: ET.Element) -> list[tuple[str, tuple[str, ...]]] | None:
+    """Per-character styling, or None when the container holds real blocks."""
+    out: list[tuple[str, tuple[str, ...]]] = []
+    marks: list[str] = []
+
+    def walk(node: ET.Element) -> bool:
+        for ch in node.text or "":
+            out.append((ch, tuple(marks)))
+        for child in node:
+            if child.tag == "br":
+                out.append(("\n", tuple(marks)))
+            elif child.tag == "span" and set(child.attrib) == {"text-color"}:
+                marks.append("color:" + str(child.get("text-color")))
+                ok = walk(child)
+                marks.pop()
+                if not ok:
+                    return False
+            elif child.tag in _STYLE_TAGS or child.tag in ("strong", "i", "s"):
+                marks.append({"strong": "b", "i": "em", "s": "del"}.get(child.tag, child.tag))
+                ok = walk(child)
+                marks.pop()
+                if not ok:
+                    return False
+            else:
+                return False
+            for ch in child.tail or "":
+                out.append((ch, tuple(marks)))
+        return True
+
+    return out if walk(el) else None
+
+
+def _canonicalize_inline(root: ET.Element) -> None:
+    """Rewrite inline styling as text plus per-character style sets.
+
+    Feishu re-nests spans and underline runs when it stores a paragraph (for
+    example hoisting ``<u>`` outside a coloured span). The text and each
+    character's styling stay identical, so comparison follows the styling
+    rather than the element tree.
+    """
+    for el in list(root.iter()):
+        if el.tag not in _INLINE_PARENTS or not (el.text or len(el)):
+            continue
+        style_chars = _char_styles(el)
+        if style_chars is None:
+            continue
+        runs: list[list[str]] = []
+        for ch, marks in style_chars:
+            key = ",".join(sorted(marks))
+            if runs and runs[-1][1] == key:
+                runs[-1][0] += ch
+            else:
+                runs.append([ch, key])
+        del el[:]
+        el.text = json.dumps(runs, ensure_ascii=False)
+
+
+def _drop_display_attrs(root: ET.Element) -> None:
+    """Server-side display metadata is not part of the note's content."""
+    for image in root.iter("img"):
+        for attr in ("width", "height", "align", "name", "mime", "scale"):
+            image.attrib.pop(attr, None)
+        if isinstance(image.get("caption"), str):
+            image.set("caption", image.get("caption", "").rstrip("\n"))
+        if not image.get("caption"):
+            image.attrib.pop("caption", None)
+    for callout in root.iter("callout"):
+        for attr in ("background-color", "border-color", "text-color"):
+            value = callout.get(attr)
+            if isinstance(value, str) and value.startswith("rgb("):
+                del callout.attrib[attr]
+
+
 def comparison_xml(xml: str) -> str:
     """Canonical emitted XML; Feishu may omit explicit default left in a cell."""
-    if "<table>" not in xml or 'align="left"' not in xml:
+    if not any(tag in xml for tag in ("<table>", "<li>", "<b>", "<em>", "<grid>", "<sheet", "<column")):
         return xml
     root = ET.fromstring("<root>" + xml + "</root>")
     for table in root.iter("table"):
@@ -94,7 +258,25 @@ def comparison_xml(xml: str) -> str:
                     and cell[0].get("align") == "left"
                 ):
                     del cell[0].attrib["align"]
+    _flatten_list_paragraphs(root)
+    _normalize_wire_layout(root)
+    _merge_style_runs(root)
+    _drop_display_attrs(root)
+    _canonicalize_inline(root)
     return "".join(ET.tostring(el, encoding="unicode") for el in root)
+
+
+def pipe_cell(value: str) -> str:
+    """Keep cell breaks and boundary spaces on one GFM source line."""
+    value = value.replace("  \n", "<br>")
+    if "\n" in value or "\r" in value:
+        raise CodecError("无法无损表示表格单元的换行")
+    # The Markdown table parser trims whitespace before parsing inline tokens.
+    # Entities restore the same literal spaces, including adjacent to a BR.
+    left = len(value) - len(value.lstrip(" "))
+    body = value[left:]
+    right = len(body) - len(body.rstrip(" "))
+    return "&#32;" * left + body.rstrip(" ") + "&#32;" * right
 
 
 def delimiter_row(table: ET.Element, width: int) -> list[str]:

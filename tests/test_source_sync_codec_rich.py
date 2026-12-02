@@ -58,8 +58,12 @@ def test_verified_default_palette_reencodes_without_overwriting_custom_colors():
     assert (
         ET.fromstring(write_xml(pulled, no_io)).attrib == ET.fromstring(custom).attrib
     )
-    with pytest.raises(CodecError):
-        read_xml(xml.replace("255,186,107", "4,5,6"), no_io)
+    # A colour the local palette cannot name is kept literally: the concrete
+    # value is written back unchanged, so the round trip stays faithful.
+    custom_rgb = xml.replace("255,186,107", "4,5,6")
+    pulled_rgb = read_xml(custom_rgb, no_io)
+    assert equivalent(pulled_rgb, read_xml(write_xml(pulled_rgb, no_io), no_io))
+    assert "rgb(4,5,6)" in write_xml(pulled_rgb, no_io)
 
 
 @pytest.mark.parametrize(

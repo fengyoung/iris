@@ -116,6 +116,25 @@ def test_legacy_migration_no_duplicate(pilot):
     assert actions(engine.run_sync(cfg))[target] == "unchanged"
 
 
+def test_homepage_runs_after_apply_not_preview_or_local_migration(pilot, monkeypatch):
+    from iris.source_sync import homepage
+    cfg, _, _ = pilot
+    cfg = replace(cfg, homepage_url='https://example.feishu.cn/wiki/home')
+    published = []
+
+    def record(config, state, **kwargs):
+        published.append(dict(state['last_sync']))
+        return {'status': 'updated'}
+
+    monkeypatch.setattr(homepage, 'refresh', record)
+    engine.run_sync(cfg)
+    assert not published
+    assert engine.run_sync(cfg, apply=True)['homepage']['status'] == 'updated'
+    assert published[-1]['uploaded'] == 1 and published[-1]['direction'] == '双向'
+    assert engine.run_sync(cfg, apply=True)['counts']['unchanged'] == 3
+    assert published[-1]['outcome'] == '完成，无变更'
+
+
 def test_preview_seed_incremental_directory_and_ignores(pilot):
     c, t, p = pilot
     (p.parent / "空").mkdir()

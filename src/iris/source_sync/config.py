@@ -20,6 +20,7 @@ class SyncConfig:
     source_root: Path
     pic_root: Path
     state_dir: Path
+    homepage_url: str = ""
 
 
 def validate_relative(value: object) -> str:
@@ -67,8 +68,13 @@ def load_sync_config(project_root: Path) -> SyncConfig:
     if example:
         path = path.with_suffix(".json.example")
     policy = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(policy, dict) or set(policy) != {"enabled", "space_id", "allowlist"}:
-        raise ConfigError("同步配置必须且只能包含 enabled、space_id、allowlist")
+    required = {"enabled", "space_id", "allowlist"}
+    if not isinstance(policy, dict) or not required <= policy.keys() <= required | {"homepage_url"}:
+        raise ConfigError("同步配置需要 enabled、space_id、allowlist，可选 homepage_url")
+    home = policy.get("homepage_url", "")
+    if not isinstance(home, str) or (home and not re.fullmatch(
+            r"https://[a-zA-Z0-9-]+\.(?:feishu\.cn|larksuite\.com)/wiki/[a-zA-Z0-9]+", home)):
+        raise ConfigError("homepage_url 必须是固定的飞书 Wiki 首页链接（不带查询参数）")
     enabled, space = policy["enabled"], policy["space_id"]
     if type(enabled) is not bool or (example and enabled):
         raise ConfigError("enabled 必须是布尔值；示例配置不能启用同步")
@@ -94,4 +100,4 @@ def load_sync_config(project_root: Path) -> SyncConfig:
     if enabled and (pic == source or pic.is_symlink() or state.resolve() != state
                     or state.is_relative_to(source) or source.is_relative_to(root / "data")):
         raise ConfigError("SOURCE、Pic 与同步状态目录必须独立且不可重定向")
-    return SyncConfig(enabled, space, paths, source, pic, state)
+    return SyncConfig(enabled, space, paths, source, pic, state, home)

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from hashlib import sha256
+from html import unescape as html_unescape
 from pathlib import PurePosixPath
 import re
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from markdown_it.token import Token
+
+from iris.core.exceptions import SensitiveDocumentError
+from iris.wiki._sensitive import is_sensitive_title
 
 from .codec_local import (
     CodecError,
@@ -21,12 +25,27 @@ from .codec_local import (
     split_front,
 )
 
-from .codec_native_table import is_native_table
 from .codec_table import open_cell_attrs, set_column_widths, wrap_cell
 
 from .codec_rich import register_rich, rich_tokens
 
 FRONT_CAPTION = "Obsidian frontmatter"
+# Feishu stores a concrete colour, not the Markdown token. Only values verified
+# by a live write-and-read-back are mapped; anything else fails closed.
+VERIFIED_TEXT_COLORS = {
+    "red": "rgb(216,57,49)",
+    "orange": "rgb(222,120,2)",
+    "yellow": "rgb(220,155,4)",
+    "green": "rgb(46,161,33)",
+    "blue": "rgb(36,91,219)",
+    "purple": "rgb(100,37,208)",
+    "gray": "rgb(143,149,158)",
+}
+# Exported notes carry concrete hex colours that came from these palette entries.
+VERIFIED_HEX_COLORS = {
+    "#11aaff": "blue", "11aaff": "blue", "#0099ff": "blue", "0099ff": "blue",
+    "#229922": "green", "229922": "green",
+}
 
 
 def safe_link(href: str) -> str:
@@ -120,6 +139,108 @@ def _open(t: Token, stack: list[ET.Element]) -> None:
     stack.append(ET.SubElement(stack[-1], tag, attrs))
 
 
+def _grid(raw: str, stack: list[ET.Element], doc: Document,
+          stage: Callable[[str, bytes], str]) -> None:
+    """Split a two-column export into a native Feishu grid of equal widths."""
+    match = re.fullmatch(r"<grid>([\s\S]*)</grid>", raw.strip())
+    if match is None:
+        raise CodecError("分栏结构不是完整的 <grid>")
+    columns = re.findall(
+        r'<column\s+width-ratio\s*=\s*"([0-9]+(?:\.[0-9]+)?)"\s*>([\s\S]*?)</column>',
+        match[1],
+    )
+    leftover = re.sub(
+        r'<column\s+width-ratio\s*=\s*"[0-9]+(?:\.[0-9]+)?"\s*>[\s\S]*?</column>',
+        "", match[1],
+    ).strip()
+    if not columns or leftover:
+        raise CodecError("分栏只支持若干 <column> 与其中的 Markdown 正文")
+    grid = ET.SubElement(stack[-1], "grid")
+    for ratio, body in columns:
+        if not 0 < float(ratio) < 1:
+            raise CodecError("分栏宽度比例超出范围")
+        column = ET.SubElement(grid, "column", {"width-ratio": ratio})
+        md = parser()
+        register_rich(md)
+        env: dict = {}
+        tokens = md.parse(body.replace("<!--iris-blank-->", "").strip("\n"), env)
+        if env.get("references"):
+            raise CodecError("分栏中不能丢弃 Markdown 引用定义")
+        _emit(tokens, column, doc, stage)
+        _normalize(column)
+
+
+def _html(token: Token, stack: list[ET.Element]) -> None:
+    """Project the narrow set of exporter HTML that has a Feishu equivalent."""
+    raw = token.content.strip()
+    if raw == "<p></p>":
+        ET.SubElement(stack[-1], "p")
+        return
+    title = re.fullmatch(r"<title>([^<>\n]+)</title>", raw)
+    if title:
+        # Legacy exports embedded their title in the body. Keep that text as a
+        # heading; the actual Feishu title remains the filename stem.
+        text = html_unescape(title[1]).strip()
+        if is_sensitive_title(text):
+            raise SensitiveDocumentError("旧版导出标题命中敏感文档规则，禁止同步")
+        ET.SubElement(stack[-1], "h1").text = text
+        return
+    if raw == "<u>":
+        stack.append(ET.SubElement(stack[-1], "u"))
+        return
+    if raw == "</u>":
+        if stack[-1].tag != "u":
+            raise CodecError("下划线闭合标签没有对应的起始标签")
+        stack.pop()
+        return
+    inline_context = stack[0].tag != "root"
+    if re.fullmatch(r'<readonly-block(?:\s[^<>]*)?>', raw):
+        # An opaque third-party placeholder has no content to carry over. Inside
+        # a paragraph there is nothing to add; as a block it keeps its space.
+        if not inline_context:
+            ET.SubElement(stack[-1], "p")
+        return
+    if raw == "</readonly-block>":
+        return  # Paired with the placeholder above; it holds no content.
+    if raw == "</br>":
+        # A standalone closing break is used as a visual spacer; inside a
+        # paragraph that is a line break, as a block an empty paragraph.
+        ET.SubElement(stack[-1], "br" if inline_context else "p")
+        return
+    font = re.fullmatch(
+        r'<font\s+color\s*=\s*"?\s*(#?[0-9a-fA-F]{6}|red|orange|yellow|green|blue|purple|gray)\s*"?\s*>',
+        raw,
+    )
+    if font:
+        # Feishu resolves the named token to a concrete RGB value and stores
+        # that; only values verified live round-trip exactly.
+        name = font[1].lower()
+        name = VERIFIED_HEX_COLORS.get(name, name)
+        value = VERIFIED_TEXT_COLORS.get(name)
+        if value is None:
+            raise CodecError("未验证的文字颜色，不能保证往返一致")
+        stack.append(ET.SubElement(stack[-1], "span", {"text-color": value}))
+        return
+    if raw == "</font>":
+        if stack[-1].tag != "span" or "text-color" not in stack[-1].attrib:
+            raise CodecError("字体颜色闭合标签没有对应的起始标签")
+        stack.pop()
+        return
+    if raw.startswith("<sheet ") and (raw.endswith("/>") or raw.endswith(">")):
+        attrs = dict(re.findall(r'([a-z-]+)\s*=\s*"([^"<>]*)"', raw))
+        if set(attrs) != {"sheet-id", "token"} or any(
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v) for v in attrs.values()
+        ):
+            raise CodecError("嵌入表格参数不安全或不受支持")
+        ET.SubElement(stack[-1], "sheet", attrs)
+        return
+    if raw == "</sheet>":
+        return  # The block itself carries the identifiers; the close tag adds nothing.
+    match = re.match(r"</?([a-zA-Z][a-zA-Z0-9-]*)\b", raw)
+    tag_detail = f" <{match[1]}>" if match else ""
+    raise CodecError(f"不支持的 Markdown 内容: {token.type}{tag_detail}")
+
+
 def _emit(
     tokens: Iterable[Token],
     node: ET.Element,
@@ -155,6 +276,10 @@ def _emit(
             ET.SubElement(code, "code").text = t.content.removesuffix("\n")
         elif t.type == "html_block" and t.content.strip() == "<p></p>":
             ET.SubElement(stack[-1], "p")
+        elif t.type == "html_block" and t.content.strip().startswith("<grid>"):
+            _grid(t.content, stack, doc, stage)
+        elif t.type in ("html_inline", "html_block"):
+            _html(t, stack)
         elif t.type == "hr":
             ET.SubElement(stack[-1], "hr")
         else:
@@ -197,7 +322,7 @@ def _paragraph_parts(child: ET.Element) -> list[ET.Element]:
 
 
 def _normalize(node: ET.Element) -> None:
-    if node.tag == "table" and is_native_table(node):
+    if node.tag == "table" and node.find("./colgroup") is not None:
         return  # Already validated and projected by codec_native_table.
     # Traverse backwards so replacing a paragraph by several blocks does not
     # invalidate siblings' indices. The document order itself is unchanged.
@@ -206,16 +331,22 @@ def _normalize(node: ET.Element) -> None:
         if node.tag == "li" and child.tag == "p" and len(child) == 1 and child[0].tag == "img" and not child.text and not child[0].tail:
             node[i] = child[0]
         elif node.tag == "li" and child.tag == "p":
-            if i != 0 or any(other.tag not in ("ul", "ol", "img", "table") for other in list(node)[1:]):
-                raise CodecError("暂不支持多段落列表项")
-            node.text = child.text
-            node.remove(child)
-            for j, el in enumerate(list(child)):
-                node.insert(j, el)
+            # Feishu stores the label as inline runs and continuation
+            # paragraphs as children of the same list item.
+            if i == 0 and (child.text or len(child)):
+                node.text = child.text
+                node.remove(child)
+                for j, el in enumerate(list(child)):
+                    node.insert(j, el)
+        elif child.tag == "p" and any(el.tag == "sheet" for el in child):
+            # The service hoists an embedded sheet out of a paragraph.
+            if (child.text or "").strip() or len(child) != 1 or child[0].tag != "sheet":
+                raise CodecError("嵌入表格不能与行内文字混排")
+            node[i] = child[0]
         elif child.tag == "p" and any(el.tag == "img" for el in child):
             # Feishu body images are blocks, not inline runs. A paragraph may
             # contain text then a standalone embed without a blank separator.
-            if node.tag not in ("root", "blockquote"):
+            if node.tag not in ("root", "blockquote", "column"):
                 raise CodecError("不支持列表或表格内的图片")
             node[i : i + 1] = _paragraph_parts(child)
     if node.tag == "table":

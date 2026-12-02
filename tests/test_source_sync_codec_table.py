@@ -77,7 +77,7 @@ def test_same_column_left_and_default_match_but_center_is_not_default():
         ("colgroup/col", "width", "119"),
         ("colgroup", "foo", "x"),
         ("colgroup/col", "span", "2"),
-        ("thead/tr/th", "vertical-align", "middle"),
+        ("thead/tr/th", "vertical-align", "diagonal"),
         ("tbody/tr/td", "background-color", "yellow"),
         ("thead/tr/th", "align", "center"),
         ("thead/tr/th/p", "align", "justify"),
