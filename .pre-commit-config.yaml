@@ -21,6 +21,15 @@ repos:
       - id: check-added-large-files
         args: ['--maxkb=500']
 
+  - repo: local
+    hooks:
+      - id: dashboard-privacy
+        name: Check staged dashboard artifacts
+        entry: python3 scripts/check_dashboard_privacy.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
   # 类型检查：manual 阶段，不随普通 commit 触发；按需 `pre-commit run mypy --hook-stage manual`
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v1.14.1

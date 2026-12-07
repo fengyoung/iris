@@ -68,6 +68,10 @@ class _Meta:
 
 _KB = "kb-write"  # 知识库写入互斥组
 
+# 看板台账命令的 argv / stdout 含内部链接、凭据与业务数值，面板日志会持久化，
+# 因此一律禁止从控制台启动（仅终端可用）。
+_DASH_BLOCK = "含内部链接与业务数值，会写入面板日志，请在终端运行"
+
 # fmt: off
 _META: Dict[str, _Meta] = {
     # 日常
@@ -92,6 +96,20 @@ _META: Dict[str, _Meta] = {
                                    heavy=True),
     "okr-check": _Meta("report", "OKR 双周逐项检查", ("days", "kr", "output"), heavy=True),
     "briefing": _Meta("report", "会前情报包", ("topic", "participants", "date", "days", "output")),
+    # 看板台账
+    "dashboard-add": _Meta("report", "看板入库（探测 + 规则预填）", ("url", "batch_file"),
+                           blocked=_DASH_BLOCK),
+    "dashboard-fill": _Meta("report", "补全看板台账正文与口径", ("dash_id",),
+                            blocked=_DASH_BLOCK),
+    "dashboard-list": _Meta("report", "看板台账列表（含完整度与缺口）",
+                            ("needs_attention",), blocked=_DASH_BLOCK),
+    "dashboard-check": _Meta("report", "看板台账核查（链接/完整性/重复）",
+                             ("dash_id", "deep", "fix"), blocked=_DASH_BLOCK),
+    "dashboard-overview": _Meta("report", "生成看板台账索引页", blocked=_DASH_BLOCK),
+    "dashboard-archive": _Meta("report", "停用看板台账", ("dash_id",),
+                               blocked=_DASH_BLOCK),
+    "browser-login": _Meta("report", "建立/刷新看板浏览器会话", ("url", "platform"),
+                           blocked=_DASH_BLOCK),
     # Wiki
     "discover-wiki": _Meta("wiki", "发现候选 Wiki 主题",
                            ("limit", "incremental", "export_jsonl", "export_review", "export_review_md")),

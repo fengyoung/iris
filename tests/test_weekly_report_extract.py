@@ -42,11 +42,12 @@ def _make_email(email: str, subject: str, date: str) -> dict:
 
 
 class _StubConfig:
-    """_prefilter_summaries 只用到这两个属性，用桩替代真实配置（避免读磁盘配置文件）。"""
+    """预筛配置桩，避免读运行时配置。"""
 
-    def __init__(self, whitelist, keywords):
+    def __init__(self, whitelist, keywords, patterns=None):
         self.sender_whitelist = whitelist
         self.subject_keywords = keywords
+        self.sender_subject_patterns = patterns or {}
 
 
 # ── scan_triage：search vs folder 路径 ────────────────────
@@ -136,6 +137,42 @@ def test_prefilter_empty_whitelist_passthrough():
     assert ewr._prefilter_summaries(summaries, cfg) == summaries
 
 
+def test_sender_specific_scan_recovers_weekly_without_keyword(monkeypatch):
+    email = WHITELIST[0]["email"]
+    title = "【搜索推荐】张三- 20261206"
+    cfg = _config_with_raw({"filters": {
+        "sender_whitelist": WHITELIST,
+        "sender_subject_patterns": {email: r"(?:【数据智能部】)?【搜索推荐】张三-\s*[0-9]{8}"},
+    }})
+    calls = []
+
+    def fake_run(args, timeout=90):
+        filt = json.loads(args[args.index("--filter") + 1])
+        calls.append(filt)
+        if "from" not in filt:
+            return {"messages": []}
+        return {"messages": [
+            {"message_id": "weekly", "from": f"张三 <{email}>", "subject": title},
+            {"message_id": "other", "from": WHITELIST[1]["email"], "subject": title},
+        ]}
+
+    monkeypatch.setattr(ewr.LarkMailScanner, "_run_lark", staticmethod(fake_run))
+    monkeypatch.setattr(ewr.LarkMailScanner, "fetch_message", lambda self, mid: {
+        "message_id": mid, **_make_email(email, title, "2026-12-06 15:01"),
+    })
+    emails = ewr.scan_mailbox(cfg)
+    assert [e["message_id"] for e in emails] == ["weekly"]
+    assert {"from", "time_range"} == calls[-1].keys()
+    assert calls[-1]["from"] == [email]
+    matcher = ewr.EmailFilter(WHITELIST, KEYWORDS, sender_subject_patterns=cfg.sender_subject_patterns)
+    emails += [
+        _make_email(email, "OKR双周报-搜索推荐-张三", "2026-12-07 10:00"),
+        _make_email(email, "【搜索推荐】张三- 20261206 评审", "2026-12-07 11:00"),
+        _make_email(WHITELIST[1]["email"], title, "2026-12-07 11:01"),
+    ]
+    assert [e["message_id"] for e in matcher.filter_emails(emails)] == ["weekly"]
+
+
 # ── EmailFilter：撤回通知 + 同人保留最新 ──────────────────
 
 
@@ -186,7 +223,7 @@ def test_filter_multiple_senders_and_drops_nonmatching():
 def test_has_excluded_keyword():
     f = ewr.EmailFilter(WHITELIST, KEYWORDS)
     assert f.has_excluded_keyword("OKR双周报-张三（2026.10.19-2026.10.30）")
-    assert f.has_excluded_keyword("【双周报】-w39-嘉晨")
+    assert f.has_excluded_keyword("【双周报】-w39-张三")
     assert not f.has_excluded_keyword("后端技术周报")
     assert not f.has_excluded_keyword("")
 

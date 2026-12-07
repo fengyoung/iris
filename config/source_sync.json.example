@@ -1,5 +1,10 @@
 {
   "enabled": false,
   "space_id": "YOUR_FEISHU_WIKI_SPACE_ID",
-  "allowlist": ["08-参考资料"]
+  "allowlist": [
+    "08-参考资料"
+  ],
+  "denylist": [
+    "10-看板台账"
+  ]
 }

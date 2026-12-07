@@ -32,6 +32,7 @@ DOC_TYPES = {
     "dept_mgmt": "部门管理",
     "work_briefing": "工作简报",
     "my_weekly": "我的周报",
+    "dashboard_registry": "看板台账",
 }
 
 # YAML 保留字 — 这些字符串不加引号会被解析为 non-string 类型

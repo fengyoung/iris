@@ -25,6 +25,9 @@ dependencies = [
 
 [project.optional-dependencies]
 transcribe = ["openai-whisper>=20231117"]
+# 看板台账的浏览器取数是可选能力：未安装时 capture() 抛 BrowserUnavailable 并降级为指路模式。
+# 使用系统 Chrome（channel="chrome"），无需 `playwright install chromium` 下载浏览器。
+browser = ["playwright>=1.40,<2"]
 # soupsieve 是 beautifulsoup4 的解析引擎，但其自身下界（>=1.6.1）过松，
 # 抬 bs4 无法带动它。8.3.0 命中两项 High 通告（选择器 ReDoS / 逗号列表
 # 内存放大，均修复于 2.8.4），故显式补一条下界。

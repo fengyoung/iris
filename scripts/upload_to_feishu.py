@@ -13,6 +13,28 @@ sys.path.insert(0, str(project_root / "src"))
 
 from iris.feishu.client import FeishuClient
 from iris.core.exceptions import IrisRuntimeError
+from iris.dashboards.guard import DashboardExportBlocked, ensure_exportable
+
+
+def _relative_to_source(file_path: str) -> str:
+    """把上传文件映射成 SOURCE 相对路径；不在 SOURCE 内返回空串。"""
+    source_value = os.environ.get("IRIS_WORK_DOCS_DIR", "").strip()
+    if not source_value:
+        return ""
+    try:
+        return str(Path(file_path).resolve().relative_to(Path(source_value).expanduser().resolve()))
+    except (ValueError, OSError):
+        return ""
+
+
+def assert_upload_allowed(file_path: str, content: str, *, force: bool = False) -> None:
+    """上传前 fail-closed 校验：台账目录或台账来源内容一律拒绝。"""
+    relative = _relative_to_source(file_path)
+    try:
+        ensure_exportable(content, sources=[relative] if relative else [], force=force)
+    except DashboardExportBlocked as exc:
+        print(f"拒绝上传 {file_path}：{exc}", file=sys.stderr)
+        sys.exit(2)
 
 
 def markdown_to_feishu_blocks(md_content: str) -> list:
@@ -155,8 +177,13 @@ def main():
         print("用法: python upload_to_feishu.py <markdown_file> [title]")
         sys.exit(1)
 
-    file_path = sys.argv[1]
-    custom_title = sys.argv[2] if len(sys.argv) > 2 else None
+    argv = [item for item in sys.argv[1:] if item != "--force"]
+    force = len(argv) != len(sys.argv) - 1
+    if not argv:
+        print("用法: python upload_to_feishu.py <markdown_file> [title] [--force]")
+        sys.exit(1)
+    file_path = argv[0]
+    custom_title = argv[1] if len(argv) > 1 else None
 
     # 读取文件
     if not os.path.exists(file_path):
@@ -165,6 +192,8 @@ def main():
 
     with open(file_path, 'r', encoding='utf-8') as f:
         content = f.read()
+
+    assert_upload_allowed(file_path, content, force=force)
 
     # 提取标题（从文件名或内容）
     if custom_title:

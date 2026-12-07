@@ -14,6 +14,7 @@ from typing import Any
 
 from iris.core.exceptions import IrisValueError, SensitiveDocumentError
 from iris.core.frontmatter import parse_frontmatter
+from iris.ingest.scope import is_generated_relpath, is_ledger_path
 from iris.wiki._sensitive import is_sensitive_path, is_sensitive_title
 
 
@@ -28,6 +29,8 @@ def valid_path(rel: str) -> None:
 
 def beneath(root: Path, rel: str) -> Path:
     valid_path(rel)
+    if is_ledger_path(rel):
+        raise IrisValueError(f"看板台账目录不同步：{rel}")
     path = root / rel
     if root.is_symlink() or path.resolve(strict=False) != root.resolve() / rel:
         raise IrisValueError(f"拒绝跟随符号链接：{rel}")
@@ -35,6 +38,8 @@ def beneath(root: Path, rel: str) -> Path:
 
 
 def excluded(rel: str) -> bool:
+    if is_ledger_path(rel) or is_generated_relpath(rel):
+        return True
     return Path(rel).name.casefold() == "_index.md" or is_sensitive_path(rel)
 
 

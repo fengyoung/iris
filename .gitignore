@@ -92,3 +92,14 @@ coverage.json
 
 # lark 工具运行时产物
 .lark-slides/
+
+# 本地临时工作目录（CDP 抓包、原始接口载荷，勿入库）
+.tmp/
+
+# Local business documents, dashboard snapshots and browser state are not deliverables.
+/20??年*讨论稿.md
+**/10-看板台账/
+_DASHBOARD_INDEX.md
+**/.iris/browser-profile/
+**/storageState.json
+**/storage-state.json

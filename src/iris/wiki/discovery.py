@@ -204,6 +204,7 @@ class CandidateDiscovery:
         """
         from iris.ingest import iter_chunk_items
         from ._sensitive import is_sensitive_path
+        from .discovery_rules import is_excluded_source_path
         chunks = []
         skipped = 0
         for item in iter_chunk_items(self._metadata_root, self._config.data_source.get("sources", {})):
@@ -211,7 +212,12 @@ class CandidateDiscovery:
                 chunk = ChunkSlim.from_dict(item)
             except (TypeError, ValueError):
                 continue
-            if is_sensitive_path(chunk.relative_path):
+            # 空 relative_path 是历史畸形条目（ChunkSlim.from_dict 兜底产物），
+            # 既不是敏感也不是台账，按既有行为放行，避免整篇候选被静默吞掉。
+            if chunk.relative_path and (
+                is_sensitive_path(chunk.relative_path)
+                or is_excluded_source_path(chunk.relative_path)
+            ):
                 skipped += 1
                 continue
             chunks.append(chunk)

@@ -50,6 +50,15 @@ def wait_done(runner, job_id):
     pytest.fail("child did not finish")
 
 
+def test_private_ask_args_are_not_saved(make_runner):
+    runner = make_runner("import os,sys\nassert '--query=synthetic-private' in sys.argv\nassert os.environ['IRIS_TASKPANEL_JOB']=='1'")
+    job = runner.start('ask', {'query': 'synthetic-private'})
+    assert wait_done(runner, job['id'])['status'] == 'success'
+    assert 'synthetic-private' not in runner._path(job['id']).read_text()
+    with pytest.raises(JobConflict, match='重新输入'):
+        runner.rerun(job['id'])
+
+
 def test_start_real_process_and_persist_separate_logs(make_runner):
     runner = make_runner(
         "import os,sys,json\n"

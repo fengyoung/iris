@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from iris.config.loader import ConfigError, load_env_file
+from iris.ingest.scope import LEDGER_DIR, normalize
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,29 @@ def load_sync_config(project_root: Path) -> SyncConfig:
         path = path.with_suffix(".json.example")
     policy = json.loads(path.read_text(encoding="utf-8"))
     required = {"enabled", "space_id", "allowlist"}
-    if not isinstance(policy, dict) or not required <= policy.keys() <= required | {"homepage_url"}:
-        raise ConfigError("同步配置需要 enabled、space_id、allowlist，可选 homepage_url")
+    optional = {"homepage_url", "denylist"}
+    if not isinstance(policy, dict) or not required <= policy.keys() <= required | optional:
+        raise ConfigError("同步配置需要 enabled、space_id、allowlist，可选 homepage_url / denylist")
+    deny_raw = policy.get("denylist", [])
+    if not isinstance(deny_raw, list):
+        raise ConfigError("denylist 必须是目录列表")
+    deny = {validate_relative(str(item).removesuffix("/")) for item in deny_raw}
+    allow = {str(item).removesuffix("/") for item in policy["allowlist"]}
+    overlap = deny & allow
+    if overlap:
+        raise ConfigError(
+            "denylist 与 allowlist 冲突（禁止同步的目录不得出现在白名单）: "
+            + ", ".join(sorted(overlap))
+        )
+    # fail closed：任何与台账目录存在包含关系（相等 / 嵌套 / 父级）的白名单条目都拒绝，
+    # 避免用 "10-看板台账/2026" 或上层目录绕过 denylist。
+    ledger = normalize(LEDGER_DIR).casefold()
+    for item in sorted(allow):
+        norm = normalize(item).casefold()
+        if norm == ledger or norm.startswith(ledger + "/") or ledger.startswith(norm + "/"):
+            raise ConfigError(
+                f"看板台账目录禁止同步（allowlist 含 {item!r}）；台账只由本地 registry 维护"
+            )
     home = policy.get("homepage_url", "")
     if not isinstance(home, str) or (home and not re.fullmatch(
             r"https://[a-zA-Z0-9-]+\.(?:feishu\.cn|larksuite\.com)/wiki/[a-zA-Z0-9]+", home)):

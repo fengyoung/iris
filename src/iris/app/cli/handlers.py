@@ -113,6 +113,17 @@ from iris.app.cli._handlers._games import (
 from iris.app.cli._handlers._source_sync import handle_source_sync
 
 # 聚合所有命令处理器（向后兼容：_cli_main.py 直接 import COMMAND_HANDLERS）
+from iris.app.cli._handlers._dashboards import (  # noqa: E402 - 追加域模块
+    DASHBOARD_HANDLERS,
+    handle_dashboard_add,
+    handle_dashboard_fill,
+    handle_dashboard_list,
+    handle_dashboard_check,
+    handle_dashboard_overview,
+    handle_dashboard_archive,
+    handle_browser_login,
+)
+
 COMMAND_HANDLERS = {"source-sync": handle_source_sync}
 COMMAND_HANDLERS.update(WIKI_HANDLERS)
 COMMAND_HANDLERS.update(DATA_HANDLERS)
@@ -123,6 +134,7 @@ COMMAND_HANDLERS.update(FRONTMATTER_HANDLERS)
 COMMAND_HANDLERS.update(ASSISTANT_HANDLERS)
 COMMAND_HANDLERS.update(BENCH_HANDLERS)
 COMMAND_HANDLERS.update(GAMES_HANDLERS)
+COMMAND_HANDLERS.update(DASHBOARD_HANDLERS)
 
 from iris.intelligence.cli import INTELLIGENCE_HANDLERS
 COMMAND_HANDLERS.update(INTELLIGENCE_HANDLERS)

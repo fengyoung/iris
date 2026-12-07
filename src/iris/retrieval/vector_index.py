@@ -278,8 +278,18 @@ class VectorIndex:
         vnorms[vnorms == 0] = 1e-9
         dots = np.dot(valid_vecs, qvec)
         scores = dots / (qnorm * vnorms)
-        sorted_indices = np.argsort(-scores)[:top_k]
-        return [(valid_ids[i], round(float(scores[i]), 6)) for i in sorted_indices]
+        # 台账不进通用检索：即便向量索引里残留旧向量，也在此处丢弃
+        from iris.ingest.scope import is_knowledge_chunk_id
+
+        results: List[Tuple[str, float]] = []
+        for i in np.argsort(-scores):
+            cid = valid_ids[int(i)]
+            if not is_knowledge_chunk_id(cid):
+                continue
+            results.append((cid, round(float(scores[int(i)]), 6)))
+            if len(results) >= top_k:
+                break
+        return results
 
     def is_loaded(self) -> bool:
         return self._loaded

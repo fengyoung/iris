@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from iris.source_sync.remote import FeishuRemote, _empty, _key, _safe_name
 from iris.source_sync.remote_wire import RemoteError, Wire, _token
+from iris.ingest.scope import is_knowledge_path
 from iris.wiki._sensitive import is_sensitive_title
 
 _NATIVE = frozenset({"doc", "docx", "sheet", "bitable", "slides", "mindnote"})
@@ -34,6 +35,11 @@ class _Directory:
     directories: int = 0
     documents: int = 0
     shortcuts: int = 0
+
+
+def publishable(path: str) -> bool:
+    """能否出现在可发布主页上：台账与生成制品一律不呈现。"""
+    return is_knowledge_path(path)
 
 
 def _origin(value: str) -> str:
@@ -157,12 +163,16 @@ class _Inventory:
                     root.startswith(path + "/") for root in self.roots
                 ):
                     continue
+                if not publishable(path):
+                    continue
                 if not _safe_name(title) or _key(title) in names:
                     raise RemoteError("白名单中存在不安全或不唯一的节点名称")
                 names.add(_key(title))
                 self._visit_node(current, path, node)
-            if self._in_scope(current.path) and (
-                not current.directories or current.documents or current.shortcuts
+            if (
+                self._in_scope(current.path)
+                and publishable(current.path)
+                and (not current.directories or current.documents or current.shortcuts)
             ):
                 result.append(
                     InventoryRow(

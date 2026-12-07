@@ -83,6 +83,17 @@ HIGH_VALUE_TOPIC_HINTS: list[str] = ["技术", "系统", "能力", "平台", "�
 # 低价值路径提示
 LOW_VALUE_PATH_HINTS: list[str] = ["周报", "模板", "例会", "邮件"]
 
+# 整目录排除：看板台账含内部链接与口径金额，不参与 Wiki 生成（问答检索仍可命中）
+EXCLUDED_SOURCE_PREFIXES: tuple[str, ...] = ("10-看板台账/",)  # 与 ingest.scope 保持一致
+
+
+def is_excluded_source_path(relative_path: str) -> bool:
+    """判断 SOURCE 相对路径是否属于禁止参与 Wiki 生成的目录。"""
+    from iris.ingest.scope import is_knowledge_path
+
+    # 统一走 scope：台账目录与生成制品都不得成为 Wiki 候选来源
+    return not is_knowledge_path(relative_path)
+
 # 低价值术语模式
 LOW_VALUE_TERM_PATTERNS: list[re.Pattern] = [
     re.compile(r"^V?\d+(?:\.\d+)+$"),

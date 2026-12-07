@@ -800,6 +800,46 @@
         "description": "复杂分析走增强模型"
       },
       {
+        "name": "decision_extraction",
+        "enabled": true,
+        "priority": 8,
+        "match": {
+          "task_type": "decision_extraction"
+        },
+        "route_to": "base_model",
+        "description": "主动情报任务路由"
+      },
+      {
+        "name": "decision_review",
+        "enabled": true,
+        "priority": 8,
+        "match": {
+          "task_type": "decision_review"
+        },
+        "route_to": "adv_model",
+        "description": "主动情报任务路由"
+      },
+      {
+        "name": "briefing_synthesis",
+        "enabled": true,
+        "priority": 8,
+        "match": {
+          "task_type": "briefing_synthesis"
+        },
+        "route_to": "adv_model",
+        "description": "主动情报任务路由"
+      },
+      {
+        "name": "okr_evidence_check",
+        "enabled": true,
+        "priority": 8,
+        "match": {
+          "task_type": "okr_evidence_check"
+        },
+        "route_to": "adv_model",
+        "description": "主动情报任务路由"
+      },
+      {
         "name": "wiki_rebuild_go_adv",
         "enabled": true,
         "priority": 9,
@@ -820,6 +860,17 @@
         "route_to": "base_model",
         "fallback_to": "adv_model",
         "description": "默认问答路由到 base_model"
+      },
+      {
+        "name": "dashboard_suggest",
+        "enabled": true,
+        "priority": 14,
+        "match": {
+          "task_type": "dashboard_suggest"
+        },
+        "route_to": "base_model",
+        "fallback_to": "adv_model",
+        "description": "看板用途/别名建议：短标签结构化输出，走基础模型"
       },
       {
         "name": "asr_correction_go_base",
@@ -864,46 +915,6 @@
         "route_to": "base_model",
         "fallback_to": "adv_model",
         "description": "常规纯文本任务走基础模型（兜底）"
-      },
-      {
-        "name": "decision_extraction",
-        "enabled": true,
-        "priority": 8,
-        "match": {
-          "task_type": "decision_extraction"
-        },
-        "route_to": "base_model",
-        "description": "主动情报任务路由"
-      },
-      {
-        "name": "decision_review",
-        "enabled": true,
-        "priority": 8,
-        "match": {
-          "task_type": "decision_review"
-        },
-        "route_to": "adv_model",
-        "description": "主动情报任务路由"
-      },
-      {
-        "name": "briefing_synthesis",
-        "enabled": true,
-        "priority": 8,
-        "match": {
-          "task_type": "briefing_synthesis"
-        },
-        "route_to": "adv_model",
-        "description": "主动情报任务路由"
-      },
-      {
-        "name": "okr_evidence_check",
-        "enabled": true,
-        "priority": 8,
-        "match": {
-          "task_type": "okr_evidence_check"
-        },
-        "route_to": "adv_model",
-        "description": "主动情报任务路由"
       }
     ]
   },

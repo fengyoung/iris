@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 from datetime import datetime
+from typing import Any
 
 from iris.complex_input import ComplexInputPipeline
 from iris.app.cli.helpers import (
@@ -40,15 +41,52 @@ def _build_biweekly_filename(bundle, today: datetime) -> str:
 # ── 分析报告 ────────────────────────────────────────────
 
 
+def _report_sources(blocks: Any) -> list[str]:
+    """从报告 blocks 提取来源相对路径；对象与 dict 两种形态都支持。"""
+    sources: list[str] = []
+    for block in blocks or []:
+        citation = block.get("citation") if isinstance(block, dict) else getattr(block, "citation", None)
+        if isinstance(citation, dict):
+            path = citation.get("relative_path", "")
+        elif citation is not None:
+            path = getattr(citation, "relative_path", "")
+        else:
+            path = block.get("relative_path", "") if isinstance(block, dict) else ""
+        if isinstance(path, str) and path:
+            sources.append(path)
+    return sources
+
+
 def handle_build_report(args, bundle, logger) -> int:
     from iris.analysis import AnalysisReportService
     service = AnalysisReportService(bundle)
     result = service.build_report(args.query, top_k=max(args.top_k, 4), mode=args.mode, two_stage=getattr(args, "two_stage", False))
     payload = result.to_dict()
+    if getattr(result, "mode", "") == "refused":
+        # 拒绝衍生：不落任何占位报告
+        _emit_output("build-report", {"ok": False, "mode": "refused",
+                                      "reason": "看板台账私有答案不可用于生成报告"},
+                     pretty=args.pretty)
+        return 2
     if args.output_file:
         output_path = Path(args.output_file)
         report_format = getattr(args, "output_format", "md") or "md"
+        from iris.dashboards.guard import DashboardExportBlocked, ensure_exportable
         from iris.output.converters import convert_report
+
+        # 来源提取同时兼容对象与 dict（ReportResponse.blocks 实际是 list[dict]）；
+        # 来源一律在写盘之前判定，fallback 分支不得绕过。
+        sources = _report_sources(getattr(result, "blocks", None))
+        try:
+            risks = ensure_exportable(
+                result.markdown,
+                sources=sources,
+                force=bool(getattr(args, "force_export", False)),
+            )
+            payload["export_warnings"] = [risk.reason for risk in risks if not risk.blocking]
+        except DashboardExportBlocked as exc:
+            _emit_output("build-report", {"ok": False, "error": str(exc)}, pretty=args.pretty)
+            return 1
         try:
             written = convert_report(result.markdown, output_path, format=report_format, title=args.query)
             payload["output_file"] = str(written)
@@ -70,6 +108,11 @@ def handle_build_mindmap(args, bundle, logger) -> int:
     service = MindmapService(bundle)
     result = service.build_mindmap(args.query, top_k=max(args.top_k, 4), mode=args.mode, format=args.format)
     payload = result.to_dict()
+    if (getattr(result, "llm", None) or {}).get("refused") == "dashboard":
+        _emit_output("build-mindmap", {"ok": False, "mode": "refused",
+                                       "reason": "看板台账私有答案不可用于生成导图"},
+                     pretty=args.pretty)
+        return 2
     if args.format == "mermaid" and args.output_file:
         from iris.app.cli.helpers import _write_text_file
         payload["output_file"] = str(_write_text_file(args.output_file, result.markdown))

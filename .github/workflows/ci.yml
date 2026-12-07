@@ -47,6 +47,9 @@ jobs:
       - name: Lint with ruff
         run: ruff check src scripts tests
 
+      - name: Check dashboard privacy in Git index
+        run: python scripts/check_dashboard_privacy.py
+
       - name: Security static scan
         run: python scripts/security_scan.py
 

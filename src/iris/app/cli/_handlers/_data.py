@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from iris.taskpanel.reporter import report_cli_task
 
+from pathlib import Path
 from typing import Any, Dict
 
 from iris.llm.router import ModelRouter
@@ -106,13 +107,69 @@ def handle_search(args, bundle, logger) -> int:
     return 0
 
 
+def _ledger_hit(question: str, bundle) -> bool:
+    """轻量判定：是否会命中看板台账（不取数、无网络）。"""
+    try:
+        from iris.dashboards.answer import registry_intent
+        from iris.dashboards.match import match
+        from iris.dashboards.registry import Registry
+
+        if registry_intent(question or ""):
+            return True
+        return bool(match(question or "", Registry.from_bundle(bundle).load()))
+    except Exception:  # noqa: BLE001 - 判定失败按未命中处理
+        return False
+
+
+def _drop_private_paths(paths, bundle=None):
+    """禁止把台账目录下的文件送进多模态外发链路（绕过私密边界）。"""
+    if not paths:
+        return paths
+    from iris.dashboards.models import REGISTRY_DIR_NAME
+
+    kept = []
+    for item in paths:
+        parts = Path(str(item)).expanduser().resolve().parts
+        if REGISTRY_DIR_NAME in parts:
+            continue
+        kept.append(item)
+    return kept
+
+
+def _is_under(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def handle_ask(args, bundle, logger) -> int:
+    from iris.dashboards.answer import TASKPANEL_NOTICE, is_taskpanel_job
+
+    if is_taskpanel_job() and _ledger_hit(args.query, bundle):
+        # 仅台账命中时抑制：任务面板会把 stdout 写盘，不输出正文/证据/blocks
+        _emit_output(
+            args.command,
+            {
+                "ok": True,
+                "suppressed": True,
+                "answer": TASKPANEL_NOTICE,
+                "question": "",
+                "mode": "taskpanel_redacted",
+                "notice": TASKPANEL_NOTICE,
+            },
+            pretty=args.pretty,
+        )
+        return 0
+
     from iris.complex_input import ComplexInputPipeline
     image_paths = _parse_image_list(args.image)
     if not image_paths and args.query:
         # 尝试从 query 文本中自动提取文件路径
         from iris.complex_input.detector import extract_file_paths_from_text
         image_paths = extract_file_paths_from_text(args.query)
+    image_paths = _drop_private_paths(image_paths, bundle)
     if image_paths:
         pipeline = ComplexInputPipeline(bundle)
         result = pipeline.process(args.query, file_paths=image_paths)
@@ -121,7 +178,14 @@ def handle_ask(args, bundle, logger) -> int:
     from iris.qa import QAService
     service = QAService(bundle)
     response = service.ask(args.query, top_k=args.top_k, mode=args.mode)
-    _emit_output(args.command, response.to_dict(), pretty=args.pretty)
+    payload = response.to_dict()
+    try:
+        from iris.dashboards.answer import redact_for_output
+
+        payload = redact_for_output(payload)
+    except Exception:  # noqa: BLE001 - 脱敏失败不影响主流程
+        pass
+    _emit_output(args.command, payload, pretty=args.pretty)
     return 0
 
 

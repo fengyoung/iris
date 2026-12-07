@@ -161,11 +161,16 @@ class JobRunner:
         with self._mutex, FileLock(self._lock_path):
             self._admit(spec.exclusive)
             job_id = uuid.uuid4().hex
+            # A dashboard question can itself contain a private URL or value, before
+            # the child can classify it. Keep raw ask arguments in memory only.
+            private_args = command == "ask"
+            launch_argv = [self.python, str(self.cli_script), *argv]
             job = {
                 "id": job_id,
                 "command": command,
-                "params": saved_params,
-                "argv": [self.python, str(self.cli_script), *argv],
+                "params": {} if private_args else saved_params,
+                "argv": [] if private_args else launch_argv,
+                "private_args": private_args,
                 "exclusive": spec.exclusive,
                 "status": "running",
                 "pid": None,
@@ -183,14 +188,14 @@ class JobRunner:
                     self._log_path(job_id, "stderr").open("wb") as stderr,
                 ):
                     child = subprocess.Popen(
-                        job["argv"],
+                        launch_argv,
                         cwd=self.project_root,
                         stdin=subprocess.DEVNULL,
                         stdout=stdout,
                         stderr=stderr,
                         shell=False,
                         start_new_session=True,
-                        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                        env={**os.environ, "PYTHONUNBUFFERED": "1", "IRIS_TASKPANEL_JOB": "1"},
                     )
                 self._children[job_id] = child
                 job.update(pid=child.pid, can_cancel=True)
@@ -342,6 +347,8 @@ class JobRunner:
     def rerun(self, job_id: str) -> dict[str, Any]:
         """Revalidate original parameters and create a distinct job."""
         job = self.get(job_id)
+        if job.get("private_args"):
+            raise JobConflict("问答参数出于隐私考虑未保存，请重新输入问题")
         if job["status"] == "running":
             raise JobConflict("运行中的任务不能重跑")
         return self.start(job["command"], job["params"])

@@ -78,6 +78,9 @@ CATEGORY_FIELDS: Dict[str, Tuple[str, Dict[str, str]]] = {
     "09-工作简报": ("work_briefing", {
         "source": "信息来源，如群聊名称或飞书文档",
     }),
+    # 10-看板台账 故意不登记：该目录的 frontmatter 由 `iris dashboard-*` 命令维护，
+    # 结构字段（metrics/access_* 等）无法由 LLM 提取，纳入批量提取会覆盖结构化数据。
+    # 未登记类别在 process_file 中会被直接跳过。
 }
 
 

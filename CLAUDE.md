@@ -7,7 +7,7 @@
 
 ## 项目概览
 
-**当前规模**：~57,180 行 / 255 个源码文件 / 31 模块 · CLI 78 命令 · 测试 4,756（pytest 全量）· 覆盖率 76.89%（`fail_under` 65，13 个关键模块另有独立门禁）· Ruff、mypy（含显式兼容边界）、AST 安全扫描与 SPDX SBOM 门禁通过 · 12 个项目级 Skill · Wiki 231 页 · 知识图谱节点 231 / 关系边 2,766 · 数据源 1,041 文档 / 7,979 Chunk（text-embedding-v3 / 1,024 维）
+**当前规模**：~59,734 行 / 265 个源码文件 / 32 模块 · CLI 85 命令 · 测试 4,786（pytest 全量）· 覆盖率 76.89%（`fail_under` 65，13 个关键模块另有独立门禁）· Ruff、mypy（含显式兼容边界）、AST 安全扫描与 SPDX SBOM 门禁通过 · 13 个项目级 Skill · Wiki 231 页 · 知识图谱节点 231 / 关系边 2,766 · 数据源 1,041 文档 / 7,979 Chunk（text-embedding-v3 / 1,024 维）
 
 **最新版本**（v3.51.0）：招聘评估转为服务编排，PDF 简历支持关键问题批注。详细变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -15,7 +15,7 @@
 
 ```
 Obsidian 仓库：.../WORKSPACE/WIKI-ROOT/
-├── SOURCE/   ← 数据源（9 类：01-目标管理 ~ 09-工作简报；_INDEX.md 自动维护）
+├── SOURCE/   ← 数据源（10 类：01-目标管理 ~ 10-看板台账；_INDEX.md 自动维护）
 └── LLM-WIKI/ ← Wiki 输出（01-领域 02-概念 03-项目 04-人物；index.md changelog.md）
 ```
 
@@ -134,22 +134,22 @@ Python 3.11+ · LLM API 双协议（OpenAI 兼容 / Anthropic Messages，经 zz_
 
 ```
 iris3/
-├── src/iris/          # 31 模块（config/llm/core/memory/qa/ingest/retrieval/wiki/...）
+├── src/iris/          # 32 模块（config/llm/core/memory/qa/ingest/retrieval/wiki/...）
 ├── scripts/           # CLI 入口 + 委托脚本
 ├── templates/         # Prompt / Wiki 模板
-├── tests/             # 4,756 用例（pytest 全量）
+├── tests/             # 4,786 用例（pytest 全量）
 ├── config/            # *.json gitignored，*.example 版本控制
 ├── data/              # 运行时数据（全 gitignore）
-├── .claude/skills/    # 项目级 Skill 真身（12 个，CC 原生读取）
+├── .claude/skills/    # 项目级 Skill 真身（13 个，CC 原生读取）
 ├── .agents/skills     # → ../.claude/skills（软链，DSH 据此发现）
 ├── .github/workflows/ # CI 流水线（Python 3.11-3.13）
 └── memory/            # Claude 工作记忆
 ```
 
-**src/iris 31 模块**：`config` · `llm` · `core` · `memory`（6 子模块）· `qa` · `ingest` · `retrieval` · `wiki`（最大模块，含 ASR 17 子模块）· `feed`（飞书聊天简报，11 文件）· `analysis` · `evaluation` · `complex_input` · `output` · `assistant`（实时会议参谋，14 文件）· `games`（谁是卧底）· `decisions`（决策库）· `briefing`（会前情报包）· `signals`（主动信号）· `okr_evidence`（OKR 证据）· `intelligence`（共享底座）· `app/cli`（78 命令）· `app/transcribe_meeting` · `feishu` · `utils` · `trello` · `taskpanel`（11 文件）· `source_sync`（SOURCE↔飞书同步）
+**src/iris 32 模块**：`config` · `llm` · `core` · `memory`（6 子模块）· `qa` · `ingest` · `retrieval` · `wiki`（最大模块，含 ASR 17 子模块）· `feed`（飞书聊天简报，11 文件）· `analysis` · `evaluation` · `complex_input` · `output` · `assistant`（实时会议参谋，14 文件）· `games`（谁是卧底）· `decisions`（决策库）· `briefing`（会前情报包）· `signals`（主动信号）· `okr_evidence`（OKR 证据）· `intelligence`（共享底座）· `dashboards`（看板台账）· `app/cli`（85 命令）· `app/transcribe_meeting` · `feishu` · `utils` · `trello` · `taskpanel`（11 文件）· `source_sync`（SOURCE↔飞书同步）
 
 ---
 
-## 项目级 Skill（12 个，CC + DSH 共用）
+## 项目级 Skill（13 个，CC + DSH 共用）
 
-`iris-daily-start` · `iris-wiki` · `iris-feishu-import` · `iris-feed` · `iris-meeting` · `iris-ask` · `iris-process` · `iris-report` · `iris-health` · `iris-okr-check` · `iris-release` · `iris-hire`
+`iris-daily-start` · `iris-wiki` · `iris-feishu-import` · `iris-feed` · `iris-meeting` · `iris-ask` · `iris-process` · `iris-report` · `iris-health` · `iris-okr-check` · `iris-release` · `iris-hire` · `iris-dashboard-ledger`

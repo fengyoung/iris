@@ -91,7 +91,19 @@ class MindmapService:
         self._logger = IrisLogger(config)
 
     def build_mindmap(self, query: str, *, top_k: int = 6, mode: str = "llm", format: str = "mermaid") -> MindmapResponse:
-        qa_response = self._qa.ask(query, top_k=top_k, mode=mode)
+        from iris.analysis._dashboard_gate import (
+            REFUSAL_MARKDOWN,
+            deriving,
+            is_dashboard_response,
+            log_refusal,
+        )
+
+        with deriving():
+            qa_response = self._qa.ask(query, top_k=top_k, mode=mode)
+        if is_dashboard_response(qa_response):
+            log_refusal(self._logger, "build-mindmap")
+            return MindmapResponse(query=query, format=format, markdown=REFUSAL_MARKDOWN,
+                                   blocks=[], structured={}, llm={"refused": "dashboard"})
         blocks = [{"title": b.title, "summary": b.summary, "relative_path": b.citation.relative_path,
                     "line_start": b.citation.line_start, "section_path": b.citation.section_path,
                     "score": b.score, "evidence_type": b.evidence_type} for b in qa_response.blocks]

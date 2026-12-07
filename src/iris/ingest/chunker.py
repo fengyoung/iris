@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from iris.config.loader import ConfigBundle
 from iris.ingest.scanner import DocumentRecord, MarkdownScanner, ScanSummary
+from iris.ingest.scope import is_knowledge_path
 from iris.utils.tokenization import TOKEN_RE
 from iris.utils.validation import safe_int
 
@@ -185,7 +186,7 @@ class MarkdownChunker:
         if incremental and not getattr(scan_summary, "_full_snapshot", False):
             changed_paths = {doc.relative_path for doc in scan_summary.documents}
             for rp, cached_chunks in previous.items():
-                if rp not in changed_paths:
+                if rp not in changed_paths and is_knowledge_path(rp):
                     all_chunks.extend(cached_chunks)
         else:
             # 全量快照（全量重建，或增量 + 完整源快照）：这两条路径里
@@ -202,6 +203,12 @@ class MarkdownChunker:
             if removed_paths:
                 logger.info("全量快照清理已删除文档的 chunk：%d 篇", len(removed_paths))
 
+        from iris.ingest.scope import is_knowledge_path as _in_scope
+
+        leaked = [c for c in all_chunks if not _in_scope(c.relative_path)]
+        if leaked:
+            logger.warning("丢弃台账路径 chunk %d 条（不应进入通用索引）", len(leaked))
+            all_chunks = [c for c in all_chunks if _in_scope(c.relative_path)]
         all_chunks.sort(key=lambda item: (item.relative_path, item.line_start, item.segment_index))
         return ChunkSummary(source_name=scan_summary.source_name, scanned_at=scan_summary.scanned_at,
                             document_count=scan_summary.document_count, chunk_count=len(all_chunks),
@@ -390,6 +397,9 @@ class MarkdownChunker:
                 chunk = ChunkRecord(**item)
             except TypeError:
                 _logger.warning("跳过损坏的 chunk 记录: %s", str(item)[:120])
+                continue
+            if not is_knowledge_path(chunk.relative_path):
+                # 存量索引里残留的台账 chunk：加载即丢弃，防止增量复用把它带回来
                 continue
             grouped.setdefault(chunk.relative_path, []).append(chunk)
         return grouped
@@ -615,7 +625,9 @@ def iter_chunk_items(metadata_root: Path, sources: Dict[str, Any]) -> Iterable[D
             payload = json.loads(summary_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
-        yield from payload.get("chunks", [])
+        from iris.ingest.scope import filter_chunk_items
+
+        yield from filter_chunk_items(payload.get("chunks", []))
 
 
 def _extract_fields(text: str) -> Dict[str, List[str]]:

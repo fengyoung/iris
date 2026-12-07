@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -97,6 +98,10 @@ class ExtractWeeklyReportsConfig:
         )
 
     @property
+    def sender_subject_patterns(self) -> Dict[str, str]:
+        return self._raw.get("filters", {}).get("sender_subject_patterns", {})
+
+    @property
     def sender_whitelist(self) -> List[Dict]:
         return self._raw.get("filters", {}).get("sender_whitelist", [])
 
@@ -148,6 +153,7 @@ class EmailFilter:
         sender_whitelist: List[Dict],
         subject_keywords: List[str],
         exclude_keywords: Optional[List[str]] = None,
+        sender_subject_patterns: Optional[Dict[str, str]] = None,
     ):
         self.subject_keywords = [kw.lower() for kw in subject_keywords]
         # 主题排除词（默认排除「双周报」）：双周报不单独入库，周报优先
@@ -165,6 +171,11 @@ class EmailFilter:
                 self._email_to_name[email] = name or email.split("@")[0]
 
         self._whitelist_emails = set(self._email_to_name.keys())
+        self.sender_subject_patterns = {
+            email.lower(): re.compile(pattern, re.IGNORECASE)
+            for email, pattern in (sender_subject_patterns or {}).items()
+            if email.lower() in self._whitelist_emails and pattern
+        }
 
     def is_whitelisted_sender(self, from_addr: Dict) -> bool:
         """检查发件人是否在白名单中。
@@ -180,6 +191,12 @@ class EmailFilter:
             return False
         subject_lower = subject.lower()
         return any(kw in subject_lower for kw in self.subject_keywords)
+
+    def matches_weekly_subject(self, email: str, subject: str) -> bool:
+        pattern = self.sender_subject_patterns.get(email.lower())
+        return self.has_weekly_report_keyword(subject) or bool(
+            pattern and pattern.fullmatch(subject.strip())
+        )
 
     def has_excluded_keyword(self, subject: str) -> bool:
         """主题是否命中排除词（默认「双周报」——双周报不单独入库）。"""
@@ -233,7 +250,8 @@ class EmailFilter:
                 continue
             if self.has_excluded_keyword(subject):
                 continue
-            if not self.has_weekly_report_keyword(subject):
+            email = from_addr.get("mail_address") or from_addr.get("email") or ""
+            if not self.matches_weekly_subject(email, subject):
                 continue
 
             email_data["sender_name"] = self.get_sender_name(from_addr)
@@ -387,6 +405,7 @@ class LarkMailScanner:
         max_results: int = 200,
         folder: str = "INBOX",
         query: Optional[str] = None,
+        sender: Optional[str] = None,
     ) -> List[Dict]:
         """通过 +triage 扫描邮件摘要。
 
@@ -414,7 +433,7 @@ class LarkMailScanner:
         start_str = start_date.strftime("%Y-%m-%dT%H:%M:%S+08:00")
         end_str = end_date.strftime("%Y-%m-%dT%H:%M:%S+08:00")
 
-        use_search = bool(query)
+        use_search = bool(query or sender)
 
         # 构建 filter
         # search 路径：只带 time_range（跨全文件夹）；folder 路径：带 folder + time_range
@@ -433,10 +452,12 @@ class LarkMailScanner:
                 filter_obj["folder"] = resolved_folder
                 filter_obj["time_range"] = {"start_time": start_str, "end_time": end_str}
 
+        if sender:
+            filter_obj["from"] = [sender]
         triage_filter = json.dumps(filter_obj)
 
         if use_search:
-            print(f"🔍 搜索「{query}」: {start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}")
+            print(f"🔍 搜索「{query or sender}」: {start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}")
         else:
             print(f"📬 扫描: {start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}")
 
@@ -455,7 +476,7 @@ class LarkMailScanner:
                 "--max", str(max_results),
                 "--format", "json",
             ]
-            if use_search:
+            if query:
                 cmd_args += ["--query", query]
             if page_token:
                 cmd_args += ["--page-token", page_token]
@@ -549,28 +570,21 @@ class LarkMailScanner:
 def _prefilter_summaries(
     summaries: List[Dict], config: ExtractWeeklyReportsConfig
 ) -> List[Dict]:
-    """按白名单发件人 + 主题关键词预筛 summary，减少完整正文拉取次数。
-
-    summary 的 from 是字符串（"姓名 <email>"），故按 email 子串匹配。
-    预筛结果是 EmailFilter 结果的超集（不排除撤回通知），不会丢掉合法周报。
-    无白名单时不预筛，保持兼容。
-    """
-    whitelist_emails = {
-        s.get("email", "").lower() for s in config.sender_whitelist if s.get("email")
-    }
-    if not whitelist_emails:
+    """按发件地址和主题预筛，减少完整正文拉取次数。"""
+    if not config.sender_whitelist:
         return summaries
-    keywords = [kw.lower() for kw in config.subject_keywords]
-
+    matcher = EmailFilter(
+        config.sender_whitelist,
+        config.subject_keywords,
+        sender_subject_patterns=config.sender_subject_patterns,
+    )
     kept: List[Dict] = []
-    for s in summaries:
-        from_str = (s.get("from") or "").lower()
-        subject_lower = (s.get("subject") or "").lower()
-        if not any(email in from_str for email in whitelist_emails):
-            continue
-        if not any(kw in subject_lower for kw in keywords):
-            continue
-        kept.append(s)
+    for summary in summaries:
+        _, email = parseaddr(summary.get("from") or "")
+        if matcher.is_whitelisted_sender({"email": email}) and matcher.matches_weekly_subject(
+            email, summary.get("subject") or ""
+        ):
+            kept.append(summary)
     return kept
 
 
@@ -604,6 +618,18 @@ def scan_mailbox(config: ExtractWeeklyReportsConfig) -> List[Dict]:
                 folder=folder,
             )
             all_summaries.extend(summaries)
+
+    # 专属规则按发件人跨文件夹补扫，不依赖主题或正文含通用关键词。
+    for sender in EmailFilter(
+        config.sender_whitelist,
+        config.subject_keywords,
+        sender_subject_patterns=config.sender_subject_patterns,
+    ).sender_subject_patterns:
+        all_summaries.extend(scanner.scan_triage(
+            date_from=config.date_from,
+            days_back=config.date_range_days,
+            sender=sender,
+        ))
 
     # 按日期降序排列，去重（同一封邮件可能命中多个关键词/文件夹）
     seen_ids: set = set()
@@ -1436,6 +1462,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         config.sender_whitelist,
         config.subject_keywords,
         config.subject_exclude_keywords,
+        config.sender_subject_patterns,
     )
     weekly_reports = email_filter.filter_emails(emails)
 

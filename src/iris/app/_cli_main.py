@@ -48,6 +48,9 @@ COMMANDS = [
     "feed-config", "feed-collect", "feed-pending",
     "feed-confirm", "feed-ignore",
     "frontmatter-batch", "decisions", "briefing", "signals", "okr-evidence", "okr-check",
+    # ── 看板台账 ──
+    "dashboard-add", "dashboard-fill", "dashboard-list", "dashboard-check",
+    "dashboard-overview", "dashboard-archive", "browser-login",
 ]
 
 _DELEGATED_SCRIPTS = {
@@ -65,7 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("workspace_action", nargs="?", choices=["list", "current", "search", "show", "add", "update", "report", "pending", "approve", "reject", "migrate", "tag", "check", "export-wiki"], default="current",
                         help="工作空间或情报命令子操作")
     parser.add_argument("subject", nargs="?", default="", help="决策编号、候选编号或搜索词")
-    parser.add_argument("--status", default="", help="决策执行状态")
+    parser.add_argument("--status", default="",
+                        help="决策执行状态 / dashboard-fill 台账状态（draft|active|stale|dead）")
     parser.add_argument("--owner", default="", help="决策负责人")
     parser.add_argument("--kr", default="", help="KR 标识")
     parser.add_argument("--days", type=int, default=0, help="回溯天数")
@@ -145,7 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--write", action="store_true", help="build-wiki 时写入 Wiki 目录")
     parser.add_argument("--overwrite", action="store_true", help="build-wiki 允许覆盖已有页")
     parser.add_argument("--backup", action="store_true", help="build-wiki 覆盖前保留备份")
-    parser.add_argument("--batch-file", default="", help="build-wiki 批量模式输入 JSONL")
+    parser.add_argument("--batch-file", default="",
+                        help="build-wiki 批量模式输入 JSONL / dashboard-add 批量链接文件（每行一个 URL）")
     parser.add_argument("--review-file", default="", help="build-wiki 审核模式输入 JSONL")
     parser.add_argument("--limit", type=int, default=20, help="discover-wiki 候选上限")
     parser.add_argument("--export-jsonl", default="", help="discover-wiki 导出候选 JSONL")
@@ -260,6 +265,40 @@ def build_parser() -> argparse.ArgumentParser:
                         help="undercover-game-web 监听端口（默认 7862）")
     parser.add_argument("--host", default="127.0.0.1",
                         help="undercover-game-web 监听地址（默认 127.0.0.1）")
+    # 看板台账
+    parser.add_argument("--dash-id", default="",
+                        help="dashboard-fill/check/archive 目标 id（也支持台账文件名或中文名）")
+    parser.add_argument("--needs-attention", action="store_true",
+                        help="dashboard-list 只看缺字段 / 待确认 / 非 active 的台账")
+    parser.add_argument("--deep", action="store_true",
+                        help="dashboard-check 逐条打开页面探测（较慢）")
+    parser.add_argument("--name", default="", dest="dash_name",
+                        help="dashboard-fill 重命名看板（会影响台账文件名，id 不变）")
+    parser.add_argument("--business-objects", default="", dest="business_objects",
+                        help="dashboard-fill 业务对象，逗号分隔（手动登记常缺，缺了无法激活）")
+    parser.add_argument("--aliases", default="",
+                        help="dashboard-fill 别名，逗号分隔（同时写入 frontmatter 与正文别名行）")
+    parser.add_argument("--domain", default="",
+                        help="dashboard-fill 业务域（影响索引页分组）")
+    parser.add_argument("--metrics", default="",
+                        help="dashboard-fill 指标列表，逗号分隔（覆盖原值）")
+    parser.add_argument("--primary-metrics", default="", dest="primary_metrics",
+                        help="dashboard-fill 主看板指标，逗号分隔（解决多归属歧义）")
+    parser.add_argument("--section", action="append", default=None, metavar="标题=内容",
+                        help="dashboard-fill 补正文小节，可重复（四节之外归入额外小节）")
+    parser.add_argument("--llm-suggest", action="store_true", dest="llm_suggest",
+                        help="dashboard-add 用 LLM 生成用途/别名建议（默认关闭；"
+                             "还需环境变量 IRIS_DASHBOARD_LLM_SUGGEST=1 才联网）")
+    parser.add_argument("--on-duplicate", default="", dest="on_duplicate",
+                        choices=["", "merge", "new", "skip"],
+                        help="dashboard-add 重复处置：merge 合并 / new 另建 / skip 跳过；"
+                             "仅指纹相同且未指定时默认跳过")
+    parser.add_argument("--force-export", action="store_true", dest="force_export",
+                        help="build-report 跳过看板台账外发检查（确认无外泄风险后再用）")
+    parser.add_argument("--assume-yes", action="store_true", dest="assume_yes",
+                        help="dashboard-add 跳过 diff 审查，直接接受预填结果")
+    parser.add_argument("--platform", default="",
+                        help="browser-login 平台（miaoda|zloop），未给 --url 时使用")
     return parser
 
 

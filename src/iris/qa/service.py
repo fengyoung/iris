@@ -38,6 +38,11 @@ class QAService:
         self._graph_cache: Any = None      # 惰性加载并缓存 WikiGraph（None=未尝试, False=不可用）
 
     def ask(self, question: str, *, top_k: int = 5, mode: str = "local") -> QAResponse:
+        # 第零步：看板台账优先。必须早于记忆更新与远端检索，命中后不落记忆、不写明文日志。
+        early = self._maybe_dashboard(question, [], mode=mode)
+        if early is not None:
+            return self._dashboard_response(question, early)
+
         # 第一遍：正则快速通道（仅问题文本，免费毫秒级；跳过 LLM 和挖掘检查）
         quick_updates = self._memory_updater.apply_updates(
             question, answer=None, skip_mine_check=True,
@@ -89,8 +94,71 @@ class QAService:
             response = QAResponse(question=response.question, answer=response.answer + "\n\n已同步记忆更新：\n" + update_text,
                                   retrieval_total_hits=response.retrieval_total_hits, mode=response.mode,
                                   blocks=response.blocks, structured=response.structured, llm=response.llm)
-        self._logger.log("qa_ask", response.to_dict())
+        self._logger.log("qa_ask", self._log_payload(response))
         return response
+
+    def _dashboard_response(self, question: str, early: Any) -> QAResponse:
+        """看板命中：只返回本地信息，日志仅计数/布尔，不触碰 memory。"""
+        payload = early.payload or {}
+        evidence = payload.get("evidence") or []
+        self._logger.log(
+            "qa_dashboard",
+            {
+                "hit": True,
+                "mode": payload.get("mode", "dashboard"),
+                "status": payload.get("status", ""),
+                "fetched": bool(payload.get("fetched")),
+                "evidence_count": len(evidence),
+                "unreadable": bool(payload.get("unreadable_reason")),
+                "interpreted": bool(payload.get("interpreted")),
+                "taskpanel": payload.get("mode") == "taskpanel_redacted",
+            },
+        )
+        return QAResponse(
+            question=question,
+            answer=early.answer,
+            retrieval_total_hits=0,
+            mode="dashboard",
+            blocks=[],
+            structured={"dashboard": payload},
+            llm={"dashboard": {"hit": True}},
+        )
+
+    def _strip_dashboard_blocks(self, blocks):
+        """通用问答不得携带看板台账正文：整块剔除而非脱敏，避免口径进 LLM。"""
+        try:
+            from iris.dashboards.answer import is_dashboard_path
+        except Exception:  # noqa: BLE001 - 台账模块不可用时按原样返回
+            return blocks, 0
+        kept = [
+            block
+            for block in blocks
+            if not is_dashboard_path(
+                getattr(getattr(block, "citation", None), "relative_path", "")
+            )
+        ]
+        return kept, len(blocks) - len(kept)
+
+    def _log_payload(self, response):
+        """日志只留可公开字段：台账块与 payload 细节一律脱敏。"""
+        try:
+            from iris.dashboards.answer import redact_for_log
+
+            return redact_for_log(response.to_dict())
+        except Exception:  # noqa: BLE001
+            payload = response.to_dict()
+            payload.pop("blocks", None)
+            return payload
+
+    def _maybe_dashboard(self, question: str, blocks: Any, *, mode: str = "local") -> Any:
+        """命中 SOURCE/10-看板台账 时切看板模式；任何异常都退回常规问答。"""
+        try:
+            from iris.dashboards.answer import build as build_dashboard_answer
+
+            return build_dashboard_answer(question, blocks, self._config, mode=mode)
+        except Exception:  # noqa: BLE001 - 台账链路故障时 fail closed：
+            # 返回 None 后，调用方会把台账块整块剔除，不会退化为「用口径当通用知识」
+            return None
 
     def _ask_with_llm(self, question, blocks, total_hits, retrieval_llm, wiki_hits, query_plan, structured):
         packed_context = self._context_packer.pack(blocks, wiki_hits)

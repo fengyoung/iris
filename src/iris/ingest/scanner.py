@@ -19,14 +19,19 @@ logger = logging.getLogger(__name__)
 #   ① 被切块/嵌入后成为检索证据，Wiki 会据此生成「索引文件规定了目录…」这类自引用内容；
 #   ② 每次维护都会重写它（正文含生成时间戳），于是每次运行都被判定为「已变更」，
 #      导致每天都要重新切块、重新嵌入。
-# 只匹配 SOURCE 根目录下的固定文件名；子目录中的同名文件仍视为用户文档。
+# 只匹配下列固定相对路径；其他同名文件仍视为用户文档。
 SOURCE_INDEX_FILENAME = "_INDEX.md"
-GENERATED_SOURCE_FILES = frozenset({SOURCE_INDEX_FILENAME})
+# 看板台账总览页由 CLI 生成（含全部看板名与指标），进索引会主导检索，故排除。
+DASHBOARD_REGISTRY_DIR = "10-看板台账"
+DASHBOARD_OVERVIEW_RELPATH = f"{DASHBOARD_REGISTRY_DIR}/_DASHBOARD_INDEX.md"
+GENERATED_SOURCE_FILES = frozenset({SOURCE_INDEX_FILENAME, DASHBOARD_OVERVIEW_RELPATH})
 
 
 def is_generated_source_file(relative_path: str | Path) -> bool:
     """判断相对 SOURCE 根目录的路径是否为 Iris 自动生成的制品。"""
-    return Path(relative_path).as_posix() in GENERATED_SOURCE_FILES
+    from iris.ingest.scope import is_generated_relpath
+
+    return is_generated_relpath(Path(relative_path).as_posix())
 
 
 @dataclass(frozen=True)
@@ -244,8 +249,18 @@ class MarkdownScanner:
                     continue
                 if _matches_any_pattern(candidate, source_root, exclude_patterns):
                     continue
-                relative_path = str(resolved.relative_to(source_root))
-                if is_generated_source_file(relative_path):
+                from iris.ingest.scope import is_knowledge_path, is_ledger_location
+
+                try:
+                    relative_path = str(resolved.relative_to(source_root))
+                except ValueError:
+                    # 符号链接指向 SOURCE 之外：无法判定归属，fail closed 跳过
+                    continue
+                # 台账目录整体不进入通用知识面（由本地 registry 检索）；
+                # 同时校验解析后的真实位置，防止 symlink 别名绕过
+                if not is_knowledge_path(relative_path) or is_ledger_location(
+                    resolved, [source_root]
+                ):
                     continue
                 seen_paths.add(resolved)
                 stat = candidate.stat()
