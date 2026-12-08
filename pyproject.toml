@@ -85,7 +85,8 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+# Tests also import repository-local scripts, which are not part of the installed package.
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 markers = [
     "unit: 纯逻辑测试，无 I/O，无 mock，快速反馈",
