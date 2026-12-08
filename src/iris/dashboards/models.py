@@ -42,6 +42,19 @@ PLATFORMS: tuple[str, ...] = (
 )
 FREQUENCIES: tuple[str, ...] = ("daily", "weekly", "monthly", "ad_hoc")
 KINDS: tuple[str, ...] = ("dashboard", "report")
+ANALYSIS_TYPE_LABELS = {"routine": "常规看板", "thematic": "专题分析"}
+ANALYSIS_TYPES = tuple(ANALYSIS_TYPE_LABELS)
+
+
+def analysis_type_label(value: str) -> str:
+    return ANALYSIS_TYPE_LABELS.get(value, "未分类")
+
+
+def parse_analysis_type(value: str) -> str:
+    for key, label in ANALYSIS_TYPE_LABELS.items():
+        if value == label:
+            return key
+    return value
 
 #: 正文必备小节（顺序即渲染顺序）
 SECTIONS: tuple[str, ...] = ("这个看板能回答什么", "指标口径", "怎么看", "常见误读")
@@ -409,6 +422,7 @@ class DashboardRecord:
     extra_sections: dict[str, str] = field(default_factory=dict)
     #: 首个 ``##`` 之前的正文
     preamble: str = ""
+    analysis_type: str = ""
 
     # ── 序列化 ──────────────────────────────────────────────
 
@@ -423,6 +437,7 @@ class DashboardRecord:
             "platform": self.platform,
             "platform_ref": self.platform_ref,
             "kind": self.kind,
+            "analysis_type": self.analysis_type,
             "aliases": self.aliases,
             "business_objects": self.business_objects,
             "business_domain": self.business_domain,
@@ -476,6 +491,7 @@ class DashboardRecord:
             platform=str(fields.get("platform") or "other"),
             platform_ref=str(fields.get("platform_ref") or ""),
             kind=str(fields.get("kind") or "dashboard"),
+            analysis_type=str(fields.get("analysis_type") or ""),
             status=str(fields.get("status") or STATUS_DRAFT),
             aliases=as_list(fields.get("aliases") or aliases),
             business_objects=as_list(fields.get("business_objects")),
@@ -522,6 +538,8 @@ class DashboardRecord:
             problems.append(f"primary_metrics 必须是 metrics 子集，多出: {stray}")
         if self.platform not in PLATFORMS:
             problems.append(f"platform 非法: {self.platform!r}")
+        if self.analysis_type and self.analysis_type not in ANALYSIS_TYPES:
+            problems.append("analysis_type 只能是 routine 或 thematic")
         if self.kind not in KINDS:
             problems.append(f"kind 非法: {self.kind!r}")
         if self.status not in STATUSES:

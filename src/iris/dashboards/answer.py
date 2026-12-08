@@ -29,8 +29,8 @@ from iris.dashboards.adapters import (
     Unreadable,
     fetch,
 )
-from iris.dashboards.match import is_primary, match
-from iris.dashboards.models import REGISTRY_DIR_NAME, DashboardRecord
+from iris.dashboards.match import MatchHit, is_primary, match, score_record
+from iris.dashboards.models import ANALYSIS_TYPES, REGISTRY_DIR_NAME, DashboardRecord, analysis_type_label
 from iris.dashboards.registry import DashboardRegistryError, Registry
 
 REGISTRY_PREFIX = f"{REGISTRY_DIR_NAME}/"
@@ -93,9 +93,71 @@ def dashboard_paths(blocks: Iterable[Any]) -> list[str]:
 
 _INTENT_NOUNS = ("看板", "台账", "报表")
 _INTENT_LIST = ("清单", "列表", "哪些", "登记", "有哪些", "几个", "一共")
+_TYPE_LABELS = {analysis_type_label(value): value for value in ANALYSIS_TYPES}
+_TYPE_EXPR = "(?:" + "|".join(re.escape(label) for label in _TYPE_LABELS) + ")"
+_TYPE_SET = _TYPE_EXPR + rf"(?:\s*(?:、|和|与|或|以及|及|跟|/|，|,)\s*{_TYPE_EXPR})*"
+_TYPE_LIST = re.compile(
+    rf"(?:^(?:请\s*)?(?:帮我\s*)?(?:列出|列一下|显示|查看|给我看看|找(?:出|一下|一个)?|查找|只看|仅看)"
+    rf"\s*(?:已登记的|所有|全部)?\s*(?:所有|全部)?\s*{_TYPE_SET}(?:看板)?(?:的?(?:列表|清单))?$"
+    rf"|^(?:请问\s*)?(?:我(?:已)?登记了|台账(?:中|里)?|已登记的)?\s*(?:有哪些|哪些|有多少|有几(?:个|条|份))\s*{_TYPE_SET}(?:看板)?$"
+    rf"|^(?:请问\s*)?(?:台账(?:中|里)?\s*)?{_TYPE_SET}(?:看板)?"
+    rf"\s*(?:有(?:哪些|多少|几(?:个|条|份))|(?:的)?(?:清单|列表))$)"
+)
+_TYPE_SCOPE = re.compile(
+    rf"(?:从|在|仅(?:查(?:询)?|查看)?|只(?:查(?:询)?|查看)?|限定(?:为|在)?|筛选(?:为|出)?)"
+    rf"\s*{_TYPE_SET}(?:看板)?(?:\s*(?:里|内|中|范围内)(?:的)?|(?=[，,：:\s]|$))"
+    rf"|^{_TYPE_SET}(?:看板)?\s*(?:里的?|内的?|中的?|的)"
+)
+_TYPE_TYPED_TARGET = re.compile(
+    rf"^(?:请\s*)?(?:帮我\s*)?(?:找(?:一个|一下|出)?|查找|搜索)\s*"
+    rf"{_TYPE_SET}(?:看板)?\s*[：:]\s*"
+)
+_TYPE_NEGATIVE = re.compile(
+    rf"(?:排除|不要|不含|不看|不查|不是|而非|除了|不包括)\s*(?:从|在)?\s*{_TYPE_EXPR}"
+)
+_TYPE_FIND = re.compile(r"(?:找(?:一下|一个|出|到)?|查找|寻找|搜索|定位|(?:哪个|哪些|有没有).*(?:看板|报表))")
+_TYPE_FIND_WITH_DATA = re.compile(r"(?:多少|是什么数值|是多少|数值是|怎么样|走势|趋势|同比|环比|增长了|下降了)")
+
+
+@dataclass(frozen=True)
+class _TypeRequest:
+    value: str
+    target: str = ""
+    action: str = "filter"
+
+
+def _type_request(question: str) -> _TypeRequest | None:
+    """仅明确的台账查询句式才启用过滤；正文中的分类名不是路由信号。"""
+    text = (question or "").strip().rstrip("？?。！! ")
+    values = [value for label, value in _TYPE_LABELS.items() if label in text]
+    if not values:
+        return None
+    list_request = bool(_TYPE_LIST.fullmatch(text))
+    scope = _TYPE_SCOPE.search(text)
+    typed_target = _TYPE_TYPED_TARGET.match(text)
+    if not (list_request or scope or typed_target):
+        # 「如何做专题分析」「专题分析方法」等继续走普通路由。
+        if _TYPE_NEGATIVE.search(text) and _TYPE_FIND.search(text):
+            return _TypeRequest("", action="clarify")
+        return None
+    if len(values) != 1 or _TYPE_NEGATIVE.search(text):
+        return _TypeRequest("", action="clarify")
+    if list_request:
+        return _TypeRequest(values[0], action="list")
+    marker = scope or typed_target
+    assert marker is not None
+    target = (text[:marker.start()] + text[marker.end():]).strip(" ，,：:")
+    if not target:
+        return _TypeRequest(values[0], action="list")
+    find_request = bool(typed_target or _TYPE_FIND.search(target))
+    action = "find" if find_request and not _TYPE_FIND_WITH_DATA.search(target) else "filter"
+    return _TypeRequest(values[0], target, action)
 
 
 def registry_intent(question: str) -> bool:
+    if _type_request(question) is not None:
+        # TaskPanel 也依赖此判定；即使明确过滤后无候选也不泄露问题。
+        return True
     text = question or ""
     return any(noun in text for noun in _INTENT_NOUNS) and any(
         hint in text for hint in _INTENT_LIST
@@ -598,6 +660,70 @@ def redact_for_log(payload: dict[str, Any]) -> dict[str, Any]:
 # ── 入口 ────────────────────────────────────────────────────
 
 
+def _type_summary(request: _TypeRequest, records: list[DashboardRecord]) -> DashboardAnswer:
+    label = analysis_type_label(request.value)
+    items = [
+        {"name": record.name, "platform": record.platform, "status": record.status}
+        for record in records
+    ]
+    if request.action == "find" and not items:
+        answer = f"已登记的「{label}」中没有找到匹配看板。请补充名称、别名或业务对象。"
+    elif not items:
+        answer = f"当前台账没有已登记为「{label}」的看板。"
+    else:
+        answer = f"「{label}」匹配 {len(items)} 条：\n" + "\n".join(
+            f"- {item['name']}（{item['platform']} · {item['status']}）" for item in items
+        )
+    return DashboardAnswer(answer, {
+        "mode": "registry_find" if request.action == "find" else "registry_list",
+        "analysis_type": request.value,
+        "items": items,
+    })
+
+
+def _type_hits(request: _TypeRequest, records: list[DashboardRecord]) -> list[MatchHit]:
+    """类型只约束候选范围，不用分类名为匹配加分。"""
+    target = request.target.casefold()
+    hits = match(request.target, records, limit=len(records))
+    seen = {hit.record.id for hit in hits}
+    # 普通匹配要求指标、别名或业务对象证据；显式限定类型后，全名也足以定位。
+    for record in records:
+        named = bool(record.name and record.name.casefold() in target)
+        by_object = request.action == "find" and any(
+            len(item.strip()) >= 2 and item.casefold() in target for item in record.business_objects
+        )
+        if (named or by_object) and record.id not in seen:
+            hits.append(score_record(request.target, record))
+    hits.sort(key=lambda hit: (-hit.score, hit.record.status != "active", hit.record.name))
+    return hits
+
+
+def _lookup(
+    question: str, paths: list[str], registry: Registry, request: _TypeRequest | None,
+) -> tuple[list[DashboardRecord], list[MatchHit]]:
+    if request is not None:
+        scoped = [r for r in registry.load() if r.analysis_type == request.value and r.status != "dead"]
+        if request.action == "list":
+            return scoped, []
+        hits = _type_hits(request, scoped)
+        if request.action != "find":
+            hits = hits[:3]
+        return [hit.record for hit in hits], hits
+    records = _pick_records(paths, registry) if paths else []
+    if records:
+        return records, []
+    hits = match(question, registry.load())
+    return [hit.record for hit in hits], hits
+
+
+def _empty_type_result(request: _TypeRequest) -> DashboardAnswer:
+    label = analysis_type_label(request.value)
+    return DashboardAnswer(
+        f"已登记的「{label}」中没有匹配看板，未查询其他类型。请补充看板名称或指标。",
+        {"mode": "registry_no_match", "analysis_type": request.value, "fetched": False},
+    )
+
+
 def build(
     question: str,
     blocks: Iterable[Any],
@@ -606,25 +732,48 @@ def build(
     mode: str = "local",
 ) -> DashboardAnswer | None:
     """若命中看板台账，返回看板模式应答；否则返回 None。"""
+    request = _type_request(question)
     paths = dashboard_paths(blocks)
+    from iris.analysis._dashboard_gate import REFUSAL_MARKDOWN, is_deriving
+
+    if request is not None:
+        if is_deriving():
+            return DashboardAnswer(REFUSAL_MARKDOWN, {"mode": "refused"})
+        if is_taskpanel_job():
+            return DashboardAnswer(TASKPANEL_NOTICE, {"mode": "taskpanel_redacted"})
+        if request.action == "clarify":
+            return DashboardAnswer(
+                "请明确要筛选「常规看板」还是「专题分析」。如需查看全部类型，请直接查询看板清单。",
+                {"mode": "registry_type_clarification", "fetched": False},
+            )
     try:
         registry = Registry.from_bundle(bundle)
+        records, hits = _lookup(question, paths, registry, request)
     except DashboardRegistryError:
+        if request is not None:
+            return DashboardAnswer("无法读取本地看板台账，未查询其他来源。", {"mode": "registry_unavailable"})
         return None
-    records = _pick_records(paths, registry) if paths else []
-    hits: list[Any] = []
+    if request is not None and request.action in {"list", "find"}:
+        return _type_summary(request, records)
     if not records:
-        hits = match(question, registry.load())
-        records = [hit.record for hit in hits]
-    if not records:
+        if request is not None:
+            return _empty_type_result(request)
         if registry_intent(question):
             return _list_answer(question, registry.load())
         return None
 
-    primary = [r for r in records if is_primary(r, question)]
-    record = primary[0] if primary else records[0]
+    return _build_matching_answer(question, request, records, hits, bundle, mode)
 
+
+def _build_matching_answer(
+    question: str, request: _TypeRequest | None, records: list[DashboardRecord],
+    hits: list[MatchHit], bundle: Any, mode: str,
+) -> DashboardAnswer:
     from iris.analysis._dashboard_gate import REFUSAL_MARKDOWN, is_deriving
+
+    query = request.target if request is not None else question
+    primary = [r for r in records if is_primary(r, query)]
+    record = primary[0] if primary else records[0]
 
     if is_deriving():
         # 衍生链路（报告/导图）内禁止取用台账私有答案：0 取数、0 模型调用
@@ -644,17 +793,17 @@ def build(
     failure: Unreadable | None = None
     if clarification:
         outcome = None  # 候选并列时不取数，先澄清（fail closed）
-    elif needs_data(question):
+    elif needs_data(query) or (request is not None and any(metric in query for metric in record.metrics)):
         outcome = _fetch_snapshot(record)
         if isinstance(outcome, Snapshot):
-            facts, reason = select_facts(question, record, outcome)
+            facts, reason = select_facts(query, record, outcome)
             if reason:
                 failure = Unreadable(reason)
                 if reason == REASON_METRIC_MISSING:
                     clarification = clarification or _metric_clarification(record)
             else:
-                failure = _trend_guard(question, outcome, facts) or _stale_period_guard(
-                    question, outcome
+                failure = _trend_guard(query, outcome, facts) or _stale_period_guard(
+                    query, outcome
                 )
         else:
             failure = outcome
@@ -708,10 +857,12 @@ def build(
         "interpreted": bool(note),
         "clarification": clarification,
     }
+    if request is not None:
+        payload["analysis_type"] = request.value
     return DashboardAnswer(answer=text, payload=payload)
 
 
-def _clarify(record: DashboardRecord, hits: list[Any]) -> list[str]:
+def _clarify(record: DashboardRecord, hits: list[MatchHit]) -> list[str]:
     """并列候选或命中弱时给出澄清问句。"""
     if len(hits) < 2:
         return []

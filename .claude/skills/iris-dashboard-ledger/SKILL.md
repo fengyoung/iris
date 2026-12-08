@@ -38,6 +38,8 @@ python3 scripts/run_cli.py dashboard-add --url '<链接>' --assume-yes --pretty
 # 批量仅处理用户指定的清单：--batch-file '<文件>'；逐项报告成功/跳过/失败
 ```
 
+看板类型以用户指定为准：`--analysis-type 常规看板`（`routine`）或 `--analysis-type 专题分析`（`thematic`）。未指定时，从预览的 `classification` 展示本地建议及依据，请用户单独确认；确认登记不等于确认分类。用户接受或改选后才传对应参数，也可以先不分类。不根据更新频率作判断。分类后可用 `dashboard-list --analysis-type 专题分析 --pretty` 筛选，或用 `dashboard-fill --dash-id '<id>' --analysis-type 专题分析 --dry-run` 预览修改。「看板类型」同步展示在索引中。
+
 ## 维护与核对
 
 ```bash

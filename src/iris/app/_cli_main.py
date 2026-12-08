@@ -286,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="dashboard-fill 主看板指标，逗号分隔（解决多归属歧义）")
     parser.add_argument("--section", action="append", default=None, metavar="标题=内容",
                         help="dashboard-fill 补正文小节，可重复（四节之外归入额外小节）")
+    parser.add_argument("--analysis-type", type=_dashboard_analysis_type,
+                        help="dashboard-add/fill/list 看板类型：routine（常规看板）或 thematic（专题分析）")
     parser.add_argument("--llm-suggest", action="store_true", dest="llm_suggest",
                         help="dashboard-add 用 LLM 生成用途/别名建议（默认关闭；"
                              "还需环境变量 IRIS_DASHBOARD_LLM_SUGGEST=1 才联网）")
@@ -300,6 +302,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--platform", default="",
                         help="browser-login 平台（miaoda|zloop），未给 --url 时使用")
     return parser
+
+
+def _dashboard_analysis_type(value: str) -> str:
+    from iris.dashboards.models import ANALYSIS_TYPES, parse_analysis_type
+
+    canonical = parse_analysis_type(value.strip())
+    if canonical not in ANALYSIS_TYPES:
+        raise argparse.ArgumentTypeError("请选择常规看板（routine）或专题分析（thematic）")
+    return canonical
 
 
 def main() -> int:

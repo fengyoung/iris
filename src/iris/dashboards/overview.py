@@ -23,6 +23,7 @@ from iris.dashboards.models import (
     STATUS_DRAFT,
     STATUS_STALE,
     DashboardRecord,
+    analysis_type_label,
     section_filled,
 )
 
@@ -77,14 +78,15 @@ def _pending_rows(records: list[DashboardRecord], stems: dict[str, str]) -> list
 
 def _domain_table(records: list[DashboardRecord], stems: dict[str, str]) -> list[str]:
     lines = [
-        "| 台账 | 状态 | 完整度 | 指标 | 数据时间 | 平台 | 看板 |",
-        "|---|---|---:|---:|---|---|---|",
+        "| 台账 | 看板类型 | 状态 | 完整度 | 指标 | 数据时间 | 平台 | 看板 |",
+        "|---|---|---|---:|---:|---|---|---|",
     ]
     for record in records:
         stem = stems.get(record.id, "")
         link = f"[[{_cell(stem)}\\|{_cell(record.name)}]]" if stem else _cell(record.name)
         lines.append(
-            f"| {link} | {_cell(record.status)} | {record.completeness()} | "
+            f"| {link} | {_cell(analysis_type_label(record.analysis_type))} | "
+            f"{_cell(record.status)} | {record.completeness()} | "
             f"{len(record.metrics)} | {_cell(record.data_as_of) or '—'} | "
             f"{_cell(record.platform)} | [打开]({record.url}) |"
         )

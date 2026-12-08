@@ -440,6 +440,7 @@ def _metadata_view(record: DashboardRecord | None) -> Dict[str, Any] | None:
         "name": record.name,
         "platform": record.platform,
         "kind": record.kind,
+        "analysis_type": record.analysis_type,
         "status": record.status,
         "business_domain": record.business_domain,
         "business_objects": record.business_objects[:_VIEW_LIST_CAP],

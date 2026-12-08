@@ -29,13 +29,21 @@ def test_manual_ledger_lifecycle_via_cli(tmp_path, minimal_app_config, minimal_l
     url = 'https://demo.example.test/reports/sample'
     assert cli('dashboard-add', '--url', url)['mode'] == 'preview'
     assert not list(source.rglob('*.md'))
-    added = cli('dashboard-add', '--url', url, '--assume-yes')
+    added = cli('dashboard-add', '--url', url, '--assume-yes', '--analysis-type', '专题分析')
+    assert added['items'][0]['classification']['source'] == 'manual'
+    assert added['items'][0]['analysis_type'] == 'thematic'
     board_id = added['items'][0]['id']
     assert added['created'] == 1
     assert cli('dashboard-add', '--url', url, '--assume-yes')['updated'] == 1
     assert cli('dashboard-list')['total'] == 1
     assert cli('dashboard-fill', '--dash-id', board_id, '--aliases', '样本看板', '--domain', '演示', '--assume-yes')['ok']
     index = source / '10-看板台账' / '_DASHBOARD_INDEX.md'
+    assert cli('dashboard-list', '--analysis-type', '常规看板')['total'] == 0
+    assert cli('dashboard-list', '--analysis-type', '专题分析')['items'][0]['analysis_type_label'] == '专题分析'
+    assert cli('dashboard-fill', '--dash-id', board_id, '--analysis-type', 'routine')['mode'] == 'preview'
+    assert cli('dashboard-fill', '--dash-id', board_id, '--analysis-type', 'routine', '--assume-yes')['status'] == 'draft'
+    assert cli('dashboard-list', '--analysis-type', '专题分析')['total'] == 0
+    assert '看板类型' in index.read_text() and '常规看板' in index.read_text()
     before = index.stat().st_mtime_ns
     assert cli('dashboard-overview')['ok'] and index.stat().st_mtime_ns == before
     assert '演示' in index.read_text()

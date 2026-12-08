@@ -70,6 +70,8 @@ class Prefill:
     provenance: dict[str, str] = field(default_factory=dict)
     review_needed: list[str] = field(default_factory=list)
 
+    analysis_type_suggestion: tuple[str, str] | None = None
+
     def summary(self) -> list[str]:
         lines = []
         for key in ("name", "metrics", "dimensions", "caliber", "pitfalls"):
@@ -397,7 +399,26 @@ def build_draft(
         "pitfalls": f"页面提示语 {len(pitfalls)} 条",
         "sensitive_amounts": str(len(_AMOUNT_RE.findall(caliber))),
     }
-    return Prefill(record=record, provenance=provenance, review_needed=["aliases"])
+    return Prefill(
+        record=record, provenance=provenance, review_needed=["aliases"],
+        analysis_type_suggestion=suggest_analysis_type(captured.title, captured.text),
+    )
+
+
+def suggest_analysis_type(title: str, page_text: str) -> tuple[str, str] | None:
+    """只用本地页面中的用途证据；日期、刷新频率等不参与判断。"""
+    text = f"{title}\n{page_text[:6000]}"
+    routine = any(hint in text for hint in (
+        "常规看板", "日常监控", "日常经营跟踪", "日常查看", "常态化监控", "核心指标总览", "经营指标总览",
+    ))
+    thematic = any(hint in text for hint in (
+        "专题分析", "专项分析", "归因分析", "研究问题", "验证假设", "效果评估", "根因分析", "标注对照",
+    ))
+    if routine == thematic:
+        return None
+    if routine:
+        return "routine", "页面说明指向日常监控、经营跟踪或核心指标总览"
+    return "thematic", "页面说明指向具体问题、归因、对照或效果评估"
 
 
 def _reading_guide(platform: str, captured: PageCapture) -> str:

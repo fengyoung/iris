@@ -1035,7 +1035,7 @@ def test_overview_escapes_table_pipes() -> None:
     # 未转义的裸竖线只应出现在表格分隔行
     body = text.split("## 按业务域")[1]
     row = next(line for line in body.splitlines() if line.startswith("| [["))
-    assert row.count("|") - row.count("\\|") == 8  # 7 列表格 = 8 个分隔符
+    assert row.count("|") - row.count("\\|") == 9  # 8 列表格 = 9 个分隔符
 
 
 @pytest.mark.unit

@@ -9,7 +9,10 @@ from typing import Any, Dict
 
 from iris.app.cli.helpers import _emit_output
 from iris.dashboards.models import (
+    ANALYSIS_TYPES,
     FREQUENCIES,
+    analysis_type_label,
+    parse_analysis_type,
     REGISTRY_DIR_NAME,
     SECTIONS,
     make_fingerprint,
@@ -64,6 +67,7 @@ def _merge_prefill(existing: DashboardRecord, fresh: DashboardRecord) -> Dashboa
         "platform",
         "platform_ref",
         "kind",
+        "analysis_type",
         "business_objects",
         "business_domain",
         "metrics",
@@ -329,6 +333,8 @@ def _save_draft(
         "action": action,
         "id": target.id,
         "status": target.status,
+        "analysis_type": target.analysis_type,
+        "analysis_type_label": analysis_type_label(target.analysis_type),
         "completeness": target.completeness(),
         "duplicates": {k: v for k, v in dups.items() if v},
         "diff": metadata_diff(result.get("before"), result.get("after")),
@@ -344,6 +350,41 @@ def _save_draft(
         payload["suspect_duplicate"] = bool(dups.get("by_fingerprint")) and not dups.get("by_url")
         payload["hint"] = "若非重复，用 --on-duplicate=new 另建，或 --on-duplicate=merge 合并"
     return payload
+
+
+def _review_analysis_type(prefilled: Any, specified: str, *, interactive: bool) -> dict[str, Any]:
+    """登记确认与分类确认独立；不把机器建议写入台账。"""
+    record = prefilled.record
+    if specified:
+        record.analysis_type = specified
+        return {"source": "manual", "confirmed": True, "label": analysis_type_label(specified)}
+    suggestion = getattr(prefilled, "analysis_type_suggestion", None)
+    proposed, reason = suggestion or ("", "页面未提供足够明确的用途证据")
+    source = "suggestion" if proposed else "none"
+    if interactive:
+        if proposed:
+            print(f"看板类型建议：{analysis_type_label(proposed)}（{reason}）")
+        else:
+            print(f"未给出看板类型建议：{reason}")
+        accept = "、y 接受建议" if proposed else ""
+        while True:
+            choice = _ask(f"看板类型 [1 常规看板、2 专题分析{accept}，回车暂不分类]: ").lower()
+            if not choice:
+                break
+            chosen = {"1": "routine", "2": "thematic", "y": proposed}.get(choice, parse_analysis_type(choice))
+            if chosen in ANALYSIS_TYPES:
+                record.analysis_type = chosen
+                source = "confirmed_suggestion" if choice == "y" else "manual"
+                break
+            print("请选择有效的类型，或回车暂不分类。")
+    return {
+        "source": source,
+        "confirmed": bool(record.analysis_type),
+        "label": analysis_type_label(record.analysis_type),
+        "suggested": proposed or None,
+        "suggested_label": analysis_type_label(proposed) if proposed else None,
+        "reason": reason,
+    }
 
 
 def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
@@ -402,6 +443,10 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
                 use_llm=bool(getattr(args, "llm_suggest", False)),
             )
             changes = _review_prefill(prefilled, assume_yes=assume_yes or not commit)
+            classification = _review_analysis_type(
+                prefilled, getattr(args, "analysis_type", None) or "",
+                interactive=commit and not assume_yes and _is_tty(),
+            )
             outcome = _save_draft(
                 registry, prefilled, url,
                 policy=policy, assume_yes=assume_yes, commit=commit,
@@ -412,6 +457,13 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
             outcome["provenance"] = prefilled.provenance
             outcome["gaps"] = _gap_list(prefilled.record)
             outcome["suggestions"] = suggestion
+            if outcome["analysis_type"] and outcome["analysis_type"] != prefilled.record.analysis_type:
+                classification = {
+                    "source": "existing", "confirmed": True,
+                    "label": outcome["analysis_type_label"],
+                    "reason": "保留已登记类型；如需修改请使用 dashboard-fill",
+                }
+            outcome["classification"] = classification
         except Exception as exc:  # noqa: BLE001 - 单条失败不中断批量
             outcome = {
                 "action": "failed",
@@ -466,6 +518,7 @@ def _apply_fill(
     metrics: list[str],
     primary_metrics: list[str],
     status: str,
+    analysis_type: str = "",
     sections: Dict[str, str],
     answers: Dict[str, Any],
 ) -> list[str]:
@@ -502,6 +555,9 @@ def _apply_fill(
     if metrics:
         record.metrics = metrics
         changed.append("metrics")
+    if analysis_type and record.analysis_type != analysis_type:
+        record.analysis_type = analysis_type
+        changed.append("analysis_type")
     if status:
         record.status = status
         changed.append("status")
@@ -589,9 +645,13 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         )
         return 2
 
+    analysis_type = getattr(args, "analysis_type", None) or ""
+    classification_only = bool(analysis_type) and not any((
+        aliases, name, objects, domain, metrics, primary_metrics, status, sections,
+    ))
     explicit = bool(
         aliases or name or objects or domain or metrics or primary_metrics
-        or status or sections
+        or status or sections or analysis_type
     )
     commit = _write_allowed(args)
     base = registry.resolve(target)
@@ -601,12 +661,12 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
     changed = _apply_fill(
         candidate, aliases=aliases, name=name, objects=objects, domain=domain,
         metrics=metrics, primary_metrics=primary_metrics, status=status,
-        sections=sections, answers=answers,
+        sections=sections, answers=answers, analysis_type=analysis_type,
     )
     auto_active = False
     # 只要用户没有显式指定 status，补齐到 active 级完整即自动转正
     if (
-        not status
+        not status and not classification_only
         and candidate.status == STATUS_DRAFT
         and not candidate.active_problems()
         and not candidate.review_needed
@@ -622,12 +682,13 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
             _apply_fill(
                 rec, aliases=aliases, name=name, objects=objects, domain=domain,
                 metrics=metrics, primary_metrics=primary_metrics, status=status,
-                sections=sections, answers=answers,
+                sections=sections, answers=answers, analysis_type=analysis_type,
             )
-            if not status and rec.status == STATUS_DRAFT and not rec.active_problems() and not rec.review_needed:
+            if (not status and not classification_only and rec.status == STATUS_DRAFT
+                    and not rec.active_problems() and not rec.review_needed):
                 rec.status = STATUS_ACTIVE
 
-        record = registry.update(target, _mutate, touch_verified=True)
+        record = registry.update(target, _mutate, touch_verified=not classification_only)
     path = registry.path_of(record.id)
     payload = {
         "ok": not problems,
@@ -637,6 +698,8 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         "status": record.status,
         "changed": changed,
         "auto_activated": auto_active,
+        "analysis_type": record.analysis_type,
+        "analysis_type_label": analysis_type_label(record.analysis_type),
         "gaps": _gap_list(record),
         "problems": problems,
         "completeness": record.completeness(),
@@ -655,7 +718,10 @@ def handle_dashboard_list(args: Any, bundle: Any, logger: Any) -> int:
     records = registry.load()
     needs = bool(getattr(args, "needs_attention", False))
     items: list[Dict[str, Any]] = []
+    analysis_type = getattr(args, "analysis_type", None)
     for record in records:
+        if analysis_type and record.analysis_type != analysis_type:
+            continue
         gaps = _gap_list(record)
         if needs and not (gaps or record.needs_review() or record.status != STATUS_ACTIVE):
             continue
@@ -667,6 +733,8 @@ def handle_dashboard_list(args: Any, bundle: Any, logger: Any) -> int:
                 "status": record.status,
                 "completeness": record.completeness(),
                 "metrics": len(record.metrics),
+                "analysis_type": record.analysis_type,
+                "analysis_type_label": analysis_type_label(record.analysis_type),
                 "data_as_of": record.data_as_of,
                 "last_verified": record.last_verified,
                 "gaps": gaps,
