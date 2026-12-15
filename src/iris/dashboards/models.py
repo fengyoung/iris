@@ -332,14 +332,20 @@ def url_problems(url: str) -> list[str]:
         return ["url 不能为空"]
     if any(ord(ch) < 32 or ch.isspace() for ch in raw):
         problems.append("url 含空白或控制字符")
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port  # malformed ports must be rejected before any probe
+    except ValueError:
+        return ["url 格式非法"]
     if parts.scheme != "https":
-        problems.append(f"url 必须是 https: {raw!r}")
+        problems.append("url 必须是 https")
     if not parts.hostname:
         problems.append("url 缺少主机名")
     if parts.username or parts.password:
         problems.append("url 含内嵌凭据（user:pass@），禁止写入台账")
     keys = {key.lower() for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
+    fragment = parts.fragment.split("?", 1)[-1]
+    keys.update(key.lower() for key, _ in parse_qsl(fragment, keep_blank_values=True))
     risky = sorted(keys & SENSITIVE_QUERY_KEYS)
     if risky:
         problems.append(
@@ -364,21 +370,41 @@ def make_fingerprint(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def parse_metric_aliases(raw: Any) -> dict[str, str]:
+    """Board-local map stored as a quoted JSON scalar in flat frontmatter."""
+    try:
+        mapping = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise UnsupportedFrontmatter("metric_aliases 必须是 JSON 对象") from exc
+    if not isinstance(mapping, dict) or any(
+        not isinstance(value, str) or not key.strip() or not value.strip()
+        or key != key.strip() or value != value.strip() or any(ord(c) < 32 for c in key + value)
+        for key, value in mapping.items()
+    ):
+        raise UnsupportedFrontmatter("metric_aliases 需要非空字符串到指标名的映射")
+    return mapping
+
+
 def normalize_url(url: str) -> str:
     """URL 归一化：去 fragment、去追踪参数、域名小写。"""
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-    parts = urlsplit((url or "").strip())
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return ""
     if not parts.scheme:
         return ""
-    drop = ("utm_", "from", "share_", "spm")
+    # Keep functional share ids, filters and fragment routes. Plain anchors are cosmetic.
     kept = [
         (k, v)
         for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if not k.lower().startswith(drop)
+        if not k.lower().startswith("utm_") and k.lower() != "spm"
+        and (k.lower(), v.lower()) != ("from", "share")
     ]
     return urlunsplit(
-        (parts.scheme.lower(), parts.netloc.lower(), parts.path, urlencode(kept), "")
+        (parts.scheme.lower(), parts.netloc.lower(), parts.path, urlencode(kept),
+         parts.fragment if any(c in parts.fragment for c in "/?=!") else "")
     )
 
 
@@ -423,6 +449,7 @@ class DashboardRecord:
     #: 首个 ``##`` 之前的正文
     preamble: str = ""
     analysis_type: str = ""
+    metric_aliases: dict[str, str] = field(default_factory=dict)
 
     # ── 序列化 ──────────────────────────────────────────────
 
@@ -442,6 +469,7 @@ class DashboardRecord:
             "business_objects": self.business_objects,
             "business_domain": self.business_domain,
             "metrics": self.metrics,
+            "metric_aliases": json.dumps(self.metric_aliases, ensure_ascii=False) if self.metric_aliases else "",
             "primary_metrics": self.primary_metrics,
             "dimensions": self.dimensions,
             "update_frequency": self.update_frequency,
@@ -497,6 +525,7 @@ class DashboardRecord:
             business_objects=as_list(fields.get("business_objects")),
             business_domain=str(fields.get("business_domain") or ""),
             metrics=as_list(fields.get("metrics")),
+            metric_aliases=parse_metric_aliases(fields.get("metric_aliases") or "{}"),
             primary_metrics=as_list(fields.get("primary_metrics")),
             dimensions=as_list(fields.get("dimensions")),
             update_frequency=str(fields.get("update_frequency") or ""),
@@ -528,11 +557,20 @@ class DashboardRecord:
         if not self.name.strip():
             problems.append("name 不能为空")
         problems.extend(url_problems(self.url))
+        for url in self.url_history:
+            problems.extend(f"url_history: {problem}" for problem in url_problems(url))
         if self.update_frequency and self.update_frequency not in FREQUENCIES:
             problems.append(
                 f"update_frequency 非法: {self.update_frequency!r}"
                 f"（可选 {'/'.join(FREQUENCIES)}）"
             )
+        known = {m.casefold(): m for m in self.metrics}
+        aliases: dict[str, str] = dict(known)
+        for alias, metric in self.metric_aliases.items():
+            if metric not in self.metrics or (alias.casefold() in aliases and aliases[alias.casefold()] != metric):
+                problems.append("metric_aliases 目标必须是板内指标且别名不能冲突")
+                break
+            aliases[alias.casefold()] = metric
         stray = [m for m in self.primary_metrics if m not in self.metrics]
         if stray:
             problems.append(f"primary_metrics 必须是 metrics 子集，多出: {stray}")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable
@@ -110,8 +111,10 @@ class Registry:
             try:
                 text = path.read_text(encoding="utf-8")
                 record = DashboardRecord.from_text(text)
-            except (UnsupportedFrontmatter, OSError) as exc:
-                self._unreadable.append((path, f"{type(exc).__name__}: {exc}"))
+                if not record.id or not record.url:
+                    raise UnsupportedFrontmatter("缺少有效的 id/url，无法作为台账解析")
+            except (UnsupportedFrontmatter, OSError, UnicodeError) as exc:
+                self._unreadable.append((path, type(exc).__name__))
                 continue
             if not record.name:
                 record.name = path.stem
@@ -136,15 +139,15 @@ class Registry:
     def path_of(self, record_id: str) -> Path | None:
         """按 id 找文件。完整解析 frontmatter——frontmatter 可能很长，
         只读前 600 字符会漏掉靠后的 id，进而把更新写成新建文件。"""
-        for path in self.files():
-            if self._read_id(path) == record_id:
-                return path
-        return None
+        hits = [path for path in self.files() if self._read_id(path) == record_id]
+        if len(hits) > 1:
+            raise DashboardIdConflict(f"id {record_id} 对应多个文件，拒绝写入")
+        return hits[0] if hits else None
 
     def _read_id(self, path: Path) -> str:
         try:
             fields, _ = parse_frontmatter_block(path.read_text(encoding="utf-8"))
-        except (UnsupportedFrontmatter, OSError):
+        except (UnsupportedFrontmatter, OSError, UnicodeError):
             return ""
         return str(fields.get("id") or "").strip()
 
@@ -212,7 +215,7 @@ class Registry:
         return None
 
     def find_duplicates(
-        self, url: str, name: str, metrics: Iterable[str], objects: Iterable[str]
+        self, url: str, name: str, metrics: Iterable[str], objects: Iterable[str], *, merge_id: str = ""
     ) -> tuple[DashboardRecord | None, DashboardRecord | None]:
         """一次扫描同时给出 (URL 命中, 指纹命中)，用于锁内复核重复决策。"""
         key = normalize_url(url)
@@ -230,6 +233,13 @@ class Registry:
         if len(url_hits) > 1:
             ids = "、".join(r.id for r in url_hits)
             raise DashboardRegistryError(f"同一 URL 对应多条台账，请先清理: {ids}")
+        if merge_id:
+            candidates = url_hits or fp_hits
+            if merge_id not in {item.id for item in candidates}:
+                raise DashboardRegistryError("指定合并 id 不在当前重复候选中")
+            fp_hits = [item for item in fp_hits if item.id == merge_id]
+        if not url_hits and len(fp_hits) > 1:
+            raise DashboardRegistryError("多个指纹候选，请用 --on-duplicate merge --dash-id 确认合并目标: " + "、".join(r.id for r in fp_hits))
         return (
             url_hits[0] if url_hits else None,
             fp_hits[0] if fp_hits else None,
@@ -271,6 +281,7 @@ class Registry:
         merge: Callable[[DashboardRecord, DashboardRecord], None],
         *,
         commit: bool = True,
+        merge_id: str = "",
         touch_verified: bool = False,
     ) -> Dict[str, Any]:
         """在**单把锁**内完成「复核重复 → 决策 → 合并/新建 → 写回」。
@@ -281,9 +292,11 @@ class Registry:
         """
         with registry_lock():
             by_url, by_fp = self.find_duplicates(
-                url, incoming.name, incoming.metrics, incoming.business_objects
+                url, incoming.name, incoming.metrics, incoming.business_objects, merge_id=merge_id
             )
-            action = decide(by_url, by_fp)
+            action = decide(by_url, by_fp) if (by_url or by_fp) else "new"
+            if action == "new" and by_url is not None:
+                raise DashboardIdConflict("该 URL 已登记；不能重复新建，请合并或跳过")
             target = by_url or by_fp
             dups = {
                 "by_url": by_url.id if by_url else "",
@@ -300,12 +313,12 @@ class Registry:
                 }
             if action == "merge" and target is not None:
                 before = _metadata_view(target)
+                original = deepcopy(target)
                 merge(target, incoming)
-                path = (
-                    self._save_locked(target, touch_verified=touch_verified, mode="update")
-                    if commit
-                    else None
-                )
+                changed = (original != target
+                           or (touch_verified and target.last_verified != _today()))
+                path = self._persist_locked(target, touch_verified=touch_verified,
+                                            mode="update", commit=commit and changed)
                 return {
                 "duplicates": dups,
                     "action": "updated",
@@ -317,11 +330,7 @@ class Registry:
             # 新建：id 被占用时自动让位，绝不覆盖已有台账
             if self.path_of(incoming.id) is not None:
                 incoming.id = self.next_free_id(incoming.id)
-            path = (
-                self._save_locked(incoming, touch_verified=touch_verified, mode="create")
-                if commit
-                else None
-            )
+            path = self._persist_locked(incoming, touch_verified=touch_verified, mode="create", commit=commit)
             return {
                 "duplicates": dups,
                 "action": "created",
@@ -347,8 +356,21 @@ class Registry:
         touch_verified: bool = False,
         mode: str = "auto",
     ) -> Path:
-        if touch_verified or not record.last_verified:
+        if touch_verified:
             record.last_verified = _today()
+        target = self._preflight_locked(record, mode)
+        text = record.render()
+        self._write(target, text)
+        return target
+
+    def _persist_locked(self, record: DashboardRecord, *, mode: str, commit: bool,
+                        touch_verified: bool) -> Path | None:
+        if commit:
+            return self._save_locked(record, mode=mode, touch_verified=touch_verified)
+        self._preflight_locked(record, mode)
+        return None
+
+    def _preflight_locked(self, record: DashboardRecord, mode: str) -> Path:
         # 指纹是派生值：名称/指标/业务对象变了就必须重算，否则去重语义失效
         record.fingerprint = make_fingerprint(
             record.name, record.metrics, record.business_objects
@@ -356,7 +378,6 @@ class Registry:
         problems = record.validate()
         if problems:
             raise DashboardRegistryError("台账校验未通过: " + "；".join(problems))
-        self.ensure_dir()
         self.entries()  # 触发扫描以填充 _unreadable
         broken = self.unreadable_entries()
         if broken:
@@ -370,8 +391,7 @@ class Registry:
         if mode == "update" and existing is None:
             raise DashboardRegistryError(f"要更新的台账不存在: {record.id}")
         target = existing or self._allocate_path(record)
-        text = record.render()
-        self._write(target, text)
+        self._guard_target(target)
         return target
 
     def update(
@@ -379,13 +399,18 @@ class Registry:
         query: str,
         mutator: Callable[[DashboardRecord], None],
         *,
-        touch_verified: bool = True,
+        touch_verified: bool = False,
     ) -> DashboardRecord:
         """在**同一把锁**内完成 读取 → 修改 → 写回，避免并发丢更新。"""
         with registry_lock():
             record = self._resolve_locked(query)
+            original_id = record.id
+            if self.path_of(original_id) is None:
+                raise DashboardRegistryError("目标文件不存在")
             mutator(record)
-            self._save_locked(record, touch_verified=touch_verified)
+            if original_id != record.id:
+                raise DashboardRegistryError("更新不允许修改台账 id")
+            self._save_locked(record, touch_verified=touch_verified, mode="update")
             return record
 
     def _allocate_path(self, record: DashboardRecord) -> Path:

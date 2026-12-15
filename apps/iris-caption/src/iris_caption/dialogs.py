@@ -119,6 +119,19 @@ class SettingsDialog(QDialog):
         self.model_name = QLineEdit(settings.get("deepseek_model", "deepseek-flash"))
         cloud_form.addRow("DeepSeek 模型", self.model_name)
         body.addLayout(cloud_form)
+        self.key_changed = False
+        self.correction_options = {}
+        for suffix, caption in [('context', '发送近期定稿（最多五段）'),
+                                ('references', '发送检索命中的资料片段'),
+                                ('background', '发送会议背景（含填写的参会人、项目等）')]:
+            option = 'correction_include_' + suffix
+            box = QCheckBox(caption)
+            box.setChecked(settings.get(option) is True)
+            self.correction_options[option] = box
+            body.addWidget(box)
+        scope_hint = QLabel('仅用于逐句校正。以上默认关闭；配置密钥后仍发送当前句和校正规则/保护词。不发送音频。')
+        scope_hint.setWordWrap(True)
+        body.addWidget(scope_hint)
         body.addStretch()
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
@@ -185,8 +198,11 @@ class SettingsDialog(QDialog):
                 if field.text().strip() and not Path(field.text().strip()).is_dir():
                     raise ValueError("请选择存在的模型目录")
             settings = read_settings()
-            if self.key.text().strip():
-                set_secret("deepseek", self.key.text().strip())
+            entered = self.key.text().strip()
+            if entered and entered != available_key():
+                set_secret("deepseek", entered)
+                self.key_changed = True
+            settings.update({name: box.isChecked() for name, box in self.correction_options.items()})
             settings.update(model_path=self.model.text().strip(),
                             vad_model_path=self.vad.text().strip(),
                             embedding_model_path=self.embedding.text().strip(),

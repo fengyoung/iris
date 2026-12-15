@@ -128,7 +128,7 @@ class SessionCache:
         """只接受含表格的 Snapshot；错误、空表、空正文一律不入缓存。"""
         if not isinstance(value, Snapshot) or isinstance(value, Unreadable):
             return False
-        if not value.tables:
+        if not value.facts(limit=1):
             return False
         if self.ttl <= 0 or self.max_entries <= 0:
             return False

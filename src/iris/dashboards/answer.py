@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Iterable
 
 from iris.dashboards.adapters import (
     REASON_COLUMN_MISSING,
     REASON_STALE_PERIOD,
-    parse_period,
     REASON_GUARD,
     REASON_METRIC_MISSING,
     REASON_NO_SERIES,
@@ -29,7 +30,7 @@ from iris.dashboards.adapters import (
     Unreadable,
     fetch,
 )
-from iris.dashboards.match import MatchHit, is_primary, match, score_record
+from iris.dashboards.match import MatchHit, is_primary, match, metric_hits, named_record, score_record
 from iris.dashboards.models import ANALYSIS_TYPES, REGISTRY_DIR_NAME, DashboardRecord, analysis_type_label
 from iris.dashboards.registry import DashboardRegistryError, Registry
 
@@ -42,22 +43,19 @@ TASKPANEL_NOTICE = (
 )
 _NUMBER_RE = re.compile(r"[-+−]?[\d,]+(?:\.\d+)?")
 _DATA_HINTS = (
-    "多少", "几", "变化", "趋势", "涨", "降", "增长", "下降", "对比", "同比", "环比",
-    "最近", "最新", "现在", "当前", "率", "量", "额", "均", "占比", "分布",
+    "多少", "怎样", "怎么样", "情况", "走势", "趋势", "变化", "涨", "下降", "增长", "同比", "环比",
+    "对比", "数值", "分布", "最新", "近况", "最近", "昨日", "昨天", "今天", "本月", "上月",
 )
 _TREND_HINTS = ("趋势", "走势", "变化", "涨", "降", "增长", "下降", "同比", "环比", "提升", "下滑")
-_PERIOD_RE = re.compile(
-    r"(20\d{2}\s*年\s*\d{1,2}\s*月|20\d{2}\s*年|全年|第?\s*[1-4]\s*季度|\d{1,2}\s*月|Q[1-4])"
-)
 _RECENCY_HINTS = ("最近", "最新", "现在", "当前", "当月", "本月", "这几天", "近期", "today")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fa5]{2,}")
 _COLUMN_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("变化率", ("变化率", "同比", "环比", "增幅")),
-    ("差额", ("差额", "差异")),
-    ("单均", ("单均", "均价")),
-    ("参照", ("参照", "同期", "上期")),
-    ("预算", ("预算", "当期", "本期")),
+    ("同比", ("同比",)), ("环比", ("环比",)), ("变化率", ("变化率", "增幅")),
+    ("差额", ("差额", "差异")), ("单均", ("单均", "均价")),
+    ("参照", ("参照",)), ("同期", ("同期",)), ("上期", ("上期",)),
+    ("预算", ("预算",)), ("当期", ("当期", "本期")),
 )
+_META_HINTS = ("链接", "地址", "入口", "怎么用", "怎么看", "有哪些指标", "有什么指标", "指标清单", "指标列表", "指标口径")
+_ADVICE = re.compile(r"(如何|怎样|怎么|建议|策略|办法|方法论).{0,8}(提高|提升|改善|降低|优化|分析|理解|制定)|(?:策略|方法论|改进建议)")
 
 
 @dataclass
@@ -164,8 +162,15 @@ def registry_intent(question: str) -> bool:
     )
 
 
+def explicit_board_request(question: str) -> bool:
+    """A named dashboard lookup must not fall through to memory or remote RAG."""
+    return (registry_intent(question) or (any(n in question for n in _INTENT_NOUNS)
+            and (needs_data(question) or any(h in question for h in _META_HINTS))))
+
+
 def needs_data(question: str) -> bool:
-    return any(hint in (question or "") for hint in _DATA_HINTS)
+    return (not any(hint in question for hint in _META_HINTS) and _ADVICE.search(question) is None
+            and (any(hint in question for hint in _DATA_HINTS) or bool(requested_period(question))))
 
 
 def is_trend_question(question: str) -> bool:
@@ -175,49 +180,112 @@ def is_trend_question(question: str) -> bool:
 # ── 证据选择 ────────────────────────────────────────────────
 
 
+_YEAR = r"20\d{2}"
+_ABS_PERIOD = re.compile(
+    rf"(?:(?P<qy>{_YEAR})\s*年?\s*)?(?:[Qq]\s*(?P<q>[1-4])|第?\s*(?P<cq>[1-4一二三四])\s*季度)"
+    rf"|(?P<dy>{_YEAR})\s*[-/.年]\s*(?P<dm>\d{{1,2}})\s*[-/.月]\s*(?P<dd>\d{{1,2}})(?:日|号)?"
+    rf"|(?P<my>{_YEAR})\s*(?:[-/.]|年\s*)(?P<mm>\d{{1,2}})\s*月?"
+    rf"|(?P<sy>{_YEAR})(?:\s*年(?:度|全年)?|(?=\s*(?:预算|参照|合计)))|(?P<sm>\d{{1,2}})\s*月(?:\s*(?P<sd>\d{{1,2}})[日号])?"
+)
+_WINDOW = re.compile(r"(?<!\d)(\d{1,3})\s*(?:天|日(?=窗口|滚动))")
+_RELATIVE = {"昨天": -1, "昨日": -1, "前天": -2, "今天": 0, "今日": 0}
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _period_keys(text: str) -> list[str]:
+    keys = []
+    for m in _ABS_PERIOD.finditer(text):
+        if m['q'] or m['cq']:
+            q = (m['q'] or m['cq']).translate(str.maketrans('一二三四', '1234'))
+            key = f"{m['qy'] or '*'}Q{q}"
+        elif m['dy']:
+            key = f"{m['dy']}-{int(m['dm']):02}-{int(m['dd']):02}"
+        elif m['my'] or m['sm']:
+            key = f"{m['my'] or '*'}-{int(m['mm'] or m['sm']):02}"
+            if m['sd']:
+                key += f"-{int(m['sd']):02}"
+        else:
+            key = m['sy']
+        keys.append(key)
+    return list(dict.fromkeys(keys))
+
+
+def _query_period_keys(question: str) -> list[str]:
+    keys = _period_keys(question)
+    today = _now().date()
+    keys.extend((today + timedelta(days=delta)).isoformat() for word, delta in _RELATIVE.items() if word in question)
+    if any(word in question for word in ("上月", "上个月")):
+        keys.append((today.replace(day=1) - timedelta(days=1)).strftime('%Y-%m'))
+    if any(word in question for word in ("本月", "当月", "这个月")):
+        keys.append(today.strftime('%Y-%m'))
+    if "全年" in question and not keys:
+        keys.append('全年')
+    if "去年" in question:
+        keys.append(str(today.year - 1))
+    if "今年" in question or "本年" in question:
+        keys.append(str(today.year))
+    quarter = re.search(r"(上|本|这)个?季度", question)
+    if quarter:
+        quarter_index = today.year * 4 + (today.month - 1) // 3 - int(quarter[1] == "上")
+        keys.append(f"{quarter_index // 4}Q{quarter_index % 4 + 1}")
+    for relative in ("上周", "本周", "这周", "上星期", "本星期", "上个星期"):
+        if relative in question:
+            # No ISO-week series contract yet: an unsupported week is not an unscoped request.
+            keys.append(relative)
+    # Rolling windows are independent of the business date and must also match.
+    keys.extend(f"{int(n)}天" for n in _WINDOW.findall(question))
+    return list(dict.fromkeys(keys))
+
+
 def requested_period(question: str) -> str:
-    """取问题里的期间（年+月优先于单独年/月）。"""
-    match = _PERIOD_RE.search(question or "")
-    return match.group(1).replace(" ", "") if match else ""
+    return ' '.join(_query_period_keys(question))
+
+
+def _matches_keys(keys: list[str], local: str, fact_period: str) -> bool:
+    absolute = [k for k in keys if not k.endswith('天')]
+    explicit = _period_keys(local)
+    periods = explicit or _period_keys(fact_period)
+    if len(set(absolute)) > 1:
+        # No cross-range aggregation or multi-period composites without explicit schema.
+        return False
+    for k in absolute:
+        if k == '全年' and '全年' in local + fact_period:
+            continue
+        if not any(k == e or (k.startswith('*') and k[1:] == e[4:]) for e in periods):
+            return False
+    windows = {int(n) for n in _WINDOW.findall(local + ' ' + fact_period)}
+    return all(int(k[:-1]) in windows for k in keys if k.endswith('天'))
 
 
 def period_matches(query: str, fact_period: str, fact_column: str) -> bool:
-    """期间匹配：有月份时按数值相等比较，禁止子串误命中。"""
-    q_year, q_month = parse_period(query)
-    target = f"{fact_period} {fact_column}"
-    f_year, f_month = parse_period(target)
-    if q_year is None and q_month is None:
-        # 季度/无法解析的期间：要求字面精确出现，不做宽松放行
-        token = (query or "").strip()
-        return bool(token) and (token in target)
-    if q_year is not None and f_year != q_year:
-        return False
-    if q_month is not None:
-        return f_month == q_month
-    return True
+    keys = _query_period_keys(query)
+    return bool(keys) and _matches_keys(keys, fact_column, fact_period)
 
 
 def is_recency_question(question: str) -> bool:
     return any(hint in (question or "") for hint in _RECENCY_HINTS)
 
 
+def _fresh_key(key: str, today: date) -> bool:
+    if key == today.strftime('%Y-%m'):
+        return True
+    try:
+        return 0 <= (today - date.fromisoformat(key)).days <= 1
+    except ValueError:
+        return False
+
+
+def _current_business_stamp(snapshot: Snapshot) -> bool:
+    return any(_fresh_key(k, _now().date()) for k in _period_keys(snapshot.data_as_of))
+
+
 def _stale_period_guard(question: str, snapshot: Snapshot) -> Unreadable | None:
-    """固定历史页面不能回答「最近/当月」。"""
-    if not is_recency_question(question):
-        return None
-    year, month = parse_period(snapshot.data_as_of)
-    if year is None or month is None:
-        return None
-    now = _now()
-    if (year, month) < (now.year, now.month):
+    if is_recency_question(question) and not _current_business_stamp(snapshot):
         return Unreadable(REASON_STALE_PERIOD, snapshot.data_as_of)
     return None
-
-
-def _now():
-    from datetime import datetime, timezone
-
-    return datetime.now(tz=timezone.utc)
 
 
 def requested_column(question: str) -> str:
@@ -236,93 +304,112 @@ def select_facts(
     if not facts:
         return [], REASON_STRUCTURE
 
-    haystack = (question or "").casefold()
-    metrics = [m for m in record.metrics if m and m.casefold() in haystack]
-    matched_on_column = False
-    if metrics:
-        by_label = [f for f in facts if any(m in f.label for m in metrics)]
-        if by_label:
-            facts = by_label
-        else:
-            by_column = [f for f in facts if any(m in f.column for m in metrics)]
-            if not by_column:
-                return [], REASON_METRIC_MISSING
-            facts = by_column
-            matched_on_column = True
-
-    narrowed_rows, unknown_row = _narrow_by_row_dimension(question, record, facts)
+    metrics = metric_hits(question, record)
+    if not metrics:
+        return [], REASON_METRIC_MISSING
+    matched = [f for f in facts if _fact_metric_matches(f, metrics, record)]
+    if not matched:
+        return [], REASON_METRIC_MISSING
+    narrowed, unknown_row = _narrow_by_row_dimension(question, record, matched)
     if unknown_row:
         return [], REASON_ROW_MISSING
-    if narrowed_rows:
-        facts = narrowed_rows
-
-    period = requested_period(question)
-    if period:
-        narrowed = [
-            f for f in facts if period_matches(period, f.period, f.column)
-        ]
-        if not narrowed:
+    facts = narrowed or matched
+    keys = _query_period_keys(question)
+    if keys:
+        facts = [f for f in facts if _matches_keys(keys, f"{f.label} {f.column}", f.period)]
+        if not facts:
             return [], REASON_PERIOD_MISSING
-        facts = narrowed
-
-    column = requested_column(question)
-    if column:
-        tokens = dict(_COLUMN_HINTS)[column]
-        narrowed = [
-            f
-            for f in facts
-            if any(t in f.column or t in f.unit for t in tokens)
-        ]
-        if not narrowed:
+    if is_recency_question(question):
+        facts = [f for f in facts if _current_fact(f, snapshot)]
+        if not facts:
+            return [], REASON_STALE_PERIOD
+    # Every requested comparison basis and unit must hold on the same fact.
+    columns = [tokens for _, tokens in _COLUMN_HINTS if any(t in question for t in tokens)]
+    units = _requested_units(question)
+    if units:
+        facts = [f for f in facts if _matches_units(f, units)]
+        if not facts:
             return [], REASON_COLUMN_MISSING
-        if column in {"预算", "参照", "差额", "变化率"}:
-            amount_only = [f for f in narrowed if "单均" not in f.unit]
-            if amount_only:
-                narrowed = amount_only
-        facts = narrowed
-
-    if not column and not matched_on_column:
-        if not metrics and not narrowed_rows:
-            # 未点明指标时不做「默认首列」猜测，交由调用方澄清
-            return [], REASON_METRIC_MISSING
+    if columns:
+        facts = _filter_columns(facts, columns)
+        if not facts:
+            return [], REASON_COLUMN_MISSING
+    elif not any(any(m.casefold() in f.column.casefold() for m in metrics) for f in facts):
         if len({f.period for f in facts if f.period}) <= 1:
-            # 跨期数据保留全部列，供趋势判断；同期多口径列才收窄
             facts = _default_column(facts)
+            if not facts:
+                return [], REASON_COLUMN_MISSING
     return facts, ""
+
+
+def _fact_metric_matches(fact: EvidenceFact, metrics: list[str], record: DashboardRecord) -> bool:
+    # A substring alone is not proof: 不一致率 must not answer 一致率 and
+    # non-operating revenue must not answer total revenue. Strip only known
+    # decorations (period, unit, sorting glyph) before requiring equality.
+    for text in (fact.label, fact.column):
+        if text in metrics:
+            return True
+        present = metric_hits(text, record)
+        if present and not set(present).intersection(metrics):
+            continue
+        bare = _ABS_PERIOD.sub('', text)
+        bare = re.sub(r"(?:近|最近|滚动)?\s*\d+\s*天(?:滚动)?", '', bare)
+        bare = re.sub(r"[（(][^（）()]*[）)]", '', bare)
+        bare = bare.strip(' ·:：/（）()▾▼%')
+        if any(bare.casefold() == metric.casefold() for metric in metrics):
+            return True
+    return False
+
+
+def _current_fact(fact: EvidenceFact, snapshot: Snapshot) -> bool:
+    # Timestamp of a render/refresh never upgrades a historical fact.
+    local = _period_keys(f"{fact.label} {fact.column}") or _period_keys(fact.period)
+    return _current_business_stamp(snapshot) and (not local or all(_fresh_key(k, _now().date()) for k in local))
+
+
+_UNITS = re.compile(r"万元|千元|元/单|(?<![千万])元|千单|%")
+
+
+def _requested_units(question: str) -> set[str]:
+    # Currency or '%' in a supplied target is not a requested display unit.
+    return {m[1] for m in re.finditer(r"(?:单位(?:为|是)?|以|按|多少|[（(])\s*(万元|千元|元/单|元|千单|%)", question)}
+
+
+def _matches_units(fact: EvidenceFact, units: set[str]) -> bool:
+    return units.issubset(set(_UNITS.findall(fact.unit + ' ' + fact.column + ' ' + fact.value)))
+
+
+def _filter_columns(facts: list[EvidenceFact], columns: list[tuple[str, ...]]) -> list[EvidenceFact]:
+    result = [f for f in facts if all(any(t in f.column or t in f.unit for t in tokens) for tokens in columns)]
+    if not any('单均' in tokens for tokens in columns):
+        return [f for f in result if '单均' not in f.unit and '单均' not in f.column]
+    return result
 
 
 def _narrow_by_row_dimension(
     question: str, record: DashboardRecord, facts: list[EvidenceFact]
 ) -> tuple[list[EvidenceFact], bool]:
-    """问题点到站点/机型等行维度时，只保留对应行，不混全部行。"""
-    text = question or ""
-    metric_names = {m for m in record.metrics if m}
-    for token in _candidate_tokens(text):
-        if token in metric_names:
-            continue
-        # 只把「确实存在于候选行标签」的词当作维度值，避免「成本」误命中其他指标
-        if any(token in m for m in metric_names):
-            continue
-        matched = [f for f in facts if token in f.label]
-        if matched and len(matched) < len(facts):
-            return matched, False
-        if not matched and len(token) >= 2 and token[-1] in _label_suffixes(facts):
-            # 明确点了同类维度值（如「丙仓」）但表里没有 → 不跨维度取全部
+    """Use full row values, not arbitrary n-grams ending in the same character."""
+    labels = {f.label.strip() for f in facts} - set(record.metrics)
+    lowered = question.casefold()
+    matches = {label for label in labels if label and re.search(
+        r"(?<![a-z0-9])" + re.escape(label.casefold()) + r"(?![a-z0-9])", lowered
+    )}
+    for model in re.findall(r"(?i)(?:iphone|pixel|mate|galaxy|redmi)\s*[a-z]*\d+(?:\s*(?:pro|max|plus|ultra))*", question):
+        if labels and model.strip().casefold() not in {label.casefold() for label in matches}:
             return [], True
+    if matches:
+        matches = {lab for lab in matches if not any(lab != other and lab in other for other in matches)}
+        return [f for f in facts if f.label in matches], False
+    # Reject a named site/model missing from that table. Suffixes are domain
+    # types, not the final character of an arbitrary metric such as 营收.
+    suffixes = ("仓", "库", "站", "中心", "门店")
+    for suffix in suffixes:
+        if any(label.endswith(suffix) for label in labels) and re.search(r"[\w-]+" + suffix, question):
+            return [], True
+    if labels and re.search(r"(?:机型|站点|仓别|门店)\s*(?:为|是|[:：])\s*[^，。？? ]+", question):
+        return [], True
     return [], False
-
-
-def _label_suffixes(facts: list[EvidenceFact]) -> set[str]:
-    return {f.label[-1] for f in facts if len(f.label) >= 2}
-
-
-def _candidate_tokens(text: str) -> list[str]:
-    """按「长词优先」切中文片段，避免 4 字窗把站名一起吞掉。"""
-    tokens: list[str] = []
-    for run in _CJK_RUN_RE.findall(text or ""):
-        for size in range(min(4, len(run)), 1, -1):
-            tokens.extend(run[i : i + size] for i in range(len(run) - size + 1))
-    return tokens
 
 
 _PREFERRED_COLUMNS = ("预算", "当期", "本期", "合计")
@@ -336,7 +423,7 @@ def _default_column(facts: list[EvidenceFact]) -> list[EvidenceFact]:
         if picked:
             return picked
     first = facts[0].column
-    return [f for f in facts if f.column == first]
+    return [f for f in facts if f.column == first] if len({f.column for f in facts}) == 1 else []
 
 
 def _has_rate_column(facts: list[EvidenceFact]) -> bool:
@@ -362,6 +449,10 @@ def _trend_guard(
 
 def _numbers_in(text: str) -> list[str]:
     return [m.group(0).replace(",", "") for m in _NUMBER_RE.finditer(text or "")]
+
+
+def _fact_numbers(facts: Iterable[EvidenceFact]) -> set[str]:
+    return {n for f in facts for n in _numbers_in(f.value)}
 
 
 def allowed_numbers(record: DashboardRecord, snapshot: Snapshot | None) -> set[str]:
@@ -392,22 +483,22 @@ def guard_numbers(text: str, allowed: set[str]) -> list[str]:
 # ── 渲染 ────────────────────────────────────────────────────
 
 
-def _fetch_snapshot(record: DashboardRecord) -> Snapshot | Unreadable:
+def _fetch_snapshot(record: DashboardRecord, *, source_dir: str = "", live: bool = False) -> Snapshot | Unreadable:
     """取数入口：默认直连；开启会话缓存时走进程内 TTL 缓存（只缓存成功结果）。"""
     import os
 
-    try:
-        from iris.dashboards.session_cache import fetch_cached
+    from iris.dashboards.session_cache import fetch_cached
 
-        return fetch_cached(
-            record,
-            fetch=fetch,
-            profile=os.environ.get("IRIS_DASHBOARD_PROFILE", ""),
-            workspace=os.environ.get("IRIS_AGENT_ID", ""),
-            selection=_view_selection(record),
-        )
-    except Exception:  # noqa: BLE001 - 缓存层异常不影响取数
+    if live or not source_dir:
         return fetch(record)
+    return fetch_cached(
+        record,
+        fetch=fetch,
+        source_dir=source_dir,
+        profile=os.environ.get("IRIS_DASHBOARD_PROFILE", ""),
+        workspace=os.environ.get("IRIS_AGENT_ID", ""),
+        selection=_view_selection(record),
+    )
 
 
 def _view_selection(record: DashboardRecord) -> str:
@@ -457,9 +548,7 @@ def _confidence(
 def _render_data_section(facts: list[EvidenceFact], snapshot: Snapshot) -> list[str]:
     lines = ["【结论】"]
     lines.extend(f"- {fact.render()}" for fact in facts)
-    unit = snapshot.unit_hint()
-    if unit:
-        lines.append(f"- 表格单位：{unit}")
+    # Units belong to each selected fact, not to an arbitrary table on the page.
     if snapshot.data_as_of:
         lines.append(f"- 数据时间：{snapshot.data_as_of}")
     return lines
@@ -511,7 +600,6 @@ def interpret(
         "禁止编造数字，禁止推断未给出的趋势或期间。\n"
         # 不发送用户原问题：原文可能含金额、链接或口径片段
         f"任务：仅解读下列指标数值\n"
-        f"指标：{'、'.join(record.metrics[:8])}\n"
         f"数值：{pairs}\n"
     )
     try:
@@ -526,7 +614,7 @@ def interpret(
         text = (result.text or "").strip()
     except Exception:  # noqa: BLE001 - 解读失败不影响主答
         return ""
-    if not text or guard_numbers(text, allowed_numbers(record, None)):
+    if not text or guard_numbers(text, _fact_numbers(facts[:6])):
         return ""
     return text
 
@@ -712,7 +800,13 @@ def _lookup(
     records = _pick_records(paths, registry) if paths else []
     if records:
         return records, []
-    hits = match(question, registry.load())
+    available = registry.load()
+    hits = match(question, available, limit=len(available))
+    named = [hit for hit in hits if named_record(question, hit.record)]
+    if named:
+        hits = named
+    elif not (needs_data(question) or explicit_board_request(question)):
+        hits = []
     return [hit.record for hit in hits], hits
 
 
@@ -750,7 +844,7 @@ def build(
         registry = Registry.from_bundle(bundle)
         records, hits = _lookup(question, paths, registry, request)
     except DashboardRegistryError:
-        if request is not None:
+        if request is not None or explicit_board_request(question):
             return DashboardAnswer("无法读取本地看板台账，未查询其他来源。", {"mode": "registry_unavailable"})
         return None
     if request is not None and request.action in {"list", "find"}:
@@ -758,16 +852,23 @@ def build(
     if not records:
         if request is not None:
             return _empty_type_result(request)
-        if registry_intent(question):
+        if registry_intent(question) and not any(h in question for h in _META_HINTS):
+            if is_deriving():
+                return DashboardAnswer(REFUSAL_MARKDOWN, {"mode": "refused"})
             return _list_answer(question, registry.load())
+        if explicit_board_request(question):
+            return DashboardAnswer("没有定位到已登记的看板；请提供准确名称或别名。未查询其他来源。",
+                                   {"mode": "registry_no_match", "fetched": False})
         return None
 
-    return _build_matching_answer(question, request, records, hits, bundle, mode)
+    root = getattr(registry, "root", None)
+    source_dir = str(Path(root).resolve().parent) if root else ""
+    return _build_matching_answer(question, request, records, hits, bundle, mode, source_dir)
 
 
 def _build_matching_answer(
     question: str, request: _TypeRequest | None, records: list[DashboardRecord],
-    hits: list[MatchHit], bundle: Any, mode: str,
+    hits: list[MatchHit], bundle: Any, mode: str, source_dir: str,
 ) -> DashboardAnswer:
     from iris.analysis._dashboard_gate import REFUSAL_MARKDOWN, is_deriving
 
@@ -787,14 +888,23 @@ def _build_matching_answer(
             answer=TASKPANEL_NOTICE,
             payload={"mode": "taskpanel_redacted"},
         )
-    clarification = _clarify(record, hits)
+    clarification = [] if len(primary) == 1 else _clarify(record, hits)
+    if not clarification and any(h in query for h in _META_HINTS):
+        details = ("已登记指标：" + "、".join(record.metrics)) if "指标" in query else ""
+        return DashboardAnswer(f"{record.name}：{record.url}" + (f"\n{details}" if details else ""),
+                               {"mode": "registry_detail", "dashboard_id": record.id, "fetched": False})
 
     facts: list[EvidenceFact] = []
     failure: Unreadable | None = None
     if clarification:
         outcome = None  # 候选并列时不取数，先澄清（fail closed）
-    elif needs_data(query) or (request is not None and any(metric in query for metric in record.metrics)):
-        outcome = _fetch_snapshot(record)
+    elif (needs_data(query) or bool(metric_hits(query, record))) and _ADVICE.search(query) is None:
+        if not metric_hits(query, record):
+            failure = Unreadable(REASON_METRIC_MISSING)
+            clarification = _metric_clarification(record)
+            outcome = None
+        else:
+            outcome = _fetch_snapshot(record, source_dir=source_dir, live=is_recency_question(query))
         if isinstance(outcome, Snapshot):
             facts, reason = select_facts(query, record, outcome)
             if reason:
@@ -805,7 +915,7 @@ def _build_matching_answer(
                 failure = _trend_guard(query, outcome, facts) or _stale_period_guard(
                     query, outcome
                 )
-        else:
+        elif isinstance(outcome, Unreadable):
             failure = outcome
     else:
         outcome = None
@@ -822,16 +932,13 @@ def _build_matching_answer(
         question, record, failure or snapshot, facts=facts,
         interpretation=note, clarification=clarification,
     )
-    allowed = allowed_numbers(record, snapshot)
-    offending = guard_numbers(text, allowed)
-    if offending:  # fail closed：出现无来源数字就退回纯指引
+    # Only generated assertions need a numeric guard. Echoed question, URL,
+    # guide and completeness are attributed metadata, never business evidence.
+    offending = guard_numbers(note, _fact_numbers(facts[:6]))
+    if offending:
         snapshot, facts, note = None, [], ""
         failure = Unreadable(REASON_GUARD, "数字校验未通过")
-        text = render(
-            question, record, failure,
-            facts=[], clarification=clarification,
-        )
-        offending = guard_numbers(text, allowed_numbers(record, None))
+        text = render(question, record, failure, facts=[], clarification=clarification)
     payload = {
         "dashboard_id": record.id,
         "dashboard_name": record.name,
@@ -841,7 +948,12 @@ def _build_matching_answer(
         "fetched": snapshot is not None,
         "unreadable_reason": failure.reason if failure is not None else "",
         "data_as_of": snapshot.data_as_of if snapshot is not None else "",
+        "data_stamp_label": snapshot.data_stamp_label if snapshot is not None else "",
+        "generated_at": snapshot.generated_at if snapshot is not None else "",
+        "captured_at": snapshot.captured_at if snapshot is not None else "",
         "evidence": [f.render() for f in facts] if snapshot is not None else [],
+        "selected_facts": [{"row": f.label, "column": f.column, "unit": f.unit, "period": f.period,
+                            "value": f.value, "table_index": f.table_index} for f in facts],
         "offending_numbers": offending,
         "others": [r.id for r in records[1:]],
         "match": [
@@ -873,7 +985,7 @@ def _clarify(record: DashboardRecord, hits: list[MatchHit]) -> list[str]:
         return []
     return [
         f"你的问题在「{first.record.name}」与「{second.record.name}」上都命中，",
-        f"当前按「{record.name}」回答；如需另一个请指明看板名。",
+        "请指定一份看板后再取数。",
     ]
 
 

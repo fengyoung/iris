@@ -31,8 +31,10 @@ browser = ["playwright>=1.40,<2"]
 # soupsieve 是 beautifulsoup4 的解析引擎，但其自身下界（>=1.6.1）过松，
 # 抬 bs4 无法带动它。8.3.0 命中两项 High 通告（选择器 ReDoS / 逗号列表
 # 内存放大，均修复于 2.8.4），故显式补一条下界。
-weekly = ["beautifulsoup4>=4.12", "soupsieve>=2.8.4"]
+weekly = ["beautifulsoup4>=4.12", "soupsieve>=2.8.4", "Pillow>=12.2"]
 dev = [
+    # 测试真实的周报 HTML 引用剥离、原图校验和缩略图生成。
+    "beautifulsoup4>=4.12", "soupsieve>=2.8.4", "Pillow>=12.2",
     # 下界取 9.0.3：9.0.2 命中 PYSEC-2026-1845（/tmp/pytest-of-{user} 可预测目录）
     "pytest>=9.0.3",
     "pytest-cov>=4.0",

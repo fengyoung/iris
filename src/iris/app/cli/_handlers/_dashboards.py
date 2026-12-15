@@ -13,11 +13,13 @@ from iris.dashboards.models import (
     FREQUENCIES,
     analysis_type_label,
     parse_analysis_type,
+    parse_metric_aliases,
     REGISTRY_DIR_NAME,
     SECTIONS,
     make_fingerprint,
     normalize_url,
     section_filled,
+    url_problems,
 )
 from iris.dashboards.models import (
     STATUS_ACTIVE,
@@ -25,7 +27,7 @@ from iris.dashboards.models import (
     STATUS_DRAFT,
     DashboardRecord,
 )
-from iris.dashboards.registry import Registry
+from iris.dashboards.registry import Registry, DashboardRegistryError
 
 
 def _today() -> str:
@@ -145,12 +147,13 @@ def _apply_suggestions(
 
 def _probe_and_build(url: str) -> tuple[Any, Any]:
     """探测并预填。未配置规则的平台走手动登记（不打开浏览器）。"""
-    from iris.dashboards.browser import ensure_allowed_url
+    from iris.dashboards.browser import ensure_allowed_url, capture_state
     from iris.dashboards.enroll import (
         GENERIC_PLATFORM,
         build_draft,
         build_manual_draft,
         detect_platform,
+        has_meaningful_content,
         probe,
         probe_caliber,
     )
@@ -161,14 +164,9 @@ def _probe_and_build(url: str) -> tuple[Any, Any]:
     # 已配置平台但 origin 未获批：直接报错，不降级为手动（避免静默丢数据）
     ensure_allowed_url(url)
     captured = probe(url, platform)
-    if captured.error or captured.login_wall:
-        # 错误页/授权页全文不得入库；保留已识别的平台，降级为手动登记
-        return platform, build_manual_draft(
-            url,
-            note=f"探测未通过（{captured.error or 'login_wall'}），按手动登记处理",
-            platform=platform,
-            platform_ref=ref,
-        )
+    state = capture_state(captured)
+    if state != "ready" or not has_meaningful_content(captured):
+        raise DashboardRegistryError(f"看板未能完成预填: {state}；请核查页面或在专用窗口登录（browser-login）")
     caliber_capture = probe_caliber(url, platform) if captured.ok else None
     return platform, build_draft(url, captured, caliber_capture=caliber_capture)
 
@@ -302,6 +300,7 @@ def _save_draft(
     url: str,
     *,
     policy: str = "",
+    merge_id: str = "",
     assume_yes: bool = False,
     commit: bool = True,
 ) -> Dict[str, Any]:
@@ -325,7 +324,8 @@ def _save_draft(
     def _merge(target: DashboardRecord, incoming: DashboardRecord) -> None:
         _merge_prefill(target, incoming)
 
-    result = registry.reconcile(record, url, _decide, _merge, commit=commit)
+    result = registry.reconcile(record, url, _decide, _merge, commit=commit, merge_id=merge_id,
+                                touch_verified=record.access_readable == "true")
     action = result["action"]
     target = result["record"]
     dups = result.get("duplicates") or {}
@@ -341,6 +341,8 @@ def _save_draft(
     }
     if not commit:
         payload["preview"] = True
+        payload["planned_action"] = {"created": "would_create", "updated": "would_update",
+                                     "skipped": "would_skip"}[action]
         payload["before"] = result.get("before")
         payload["after"] = result.get("after")
     else:
@@ -387,6 +389,11 @@ def _review_analysis_type(prefilled: Any, specified: str, *, interactive: bool) 
     }
 
 
+def _safe_message(exc: Exception) -> str:
+    from iris.dashboards.browser import redact_text
+    return f"{type(exc).__name__}: {redact_text(str(exc))}"
+
+
 def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
     urls = _split_csv(args.url)
     batch_file = getattr(args, "batch_file", "") or ""
@@ -409,7 +416,7 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
     seen: set[str] = set()
     unique_urls: list[str] = []
     for url in urls:
-        key = normalize_url(url) or url
+        key = url if url_problems(url) else normalize_url(url) or url
         if key in seen:
             continue
         seen.add(key)
@@ -436,6 +443,9 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
     results: list[Dict[str, Any]] = []
     for url in unique_urls:
         try:
+            issues = url_problems(url)
+            if issues:
+                raise DashboardRegistryError("；".join(issues))
             _, prefilled = _probe_and_build(url)
             suggestion = _apply_suggestions(
                 prefilled.record,
@@ -450,9 +460,10 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
             outcome = _save_draft(
                 registry, prefilled, url,
                 policy=policy, assume_yes=assume_yes, commit=commit,
+                merge_id=(getattr(args, "dash_id", "") or "") if policy == "merge" else "",
             )
             outcome["review_changes"] = changes
-            outcome["url"] = url
+            outcome["input_number"] = len(results) + 1
             outcome["review_needed"] = prefilled.record.review_needed
             outcome["provenance"] = prefilled.provenance
             outcome["gaps"] = _gap_list(prefilled.record)
@@ -467,12 +478,12 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
         except Exception as exc:  # noqa: BLE001 - 单条失败不中断批量
             outcome = {
                 "action": "failed",
-                "url": url,
-                "error": f"{type(exc).__name__}: {exc}",
+                "input_number": len(results) + 1,
+                "error": _safe_message(exc),
             }
         results.append(outcome)
 
-    payload = {
+    payload: Dict[str, Any] = {
         "ok": all(item["action"] != "failed" for item in results),
         "mode": "write" if commit else "preview",
         "total": len(results),
@@ -482,9 +493,13 @@ def handle_dashboard_add(args: Any, bundle: Any, logger: Any) -> int:
         "failed": sum(1 for item in results if item["action"] == "failed"),
         "items": results,
     }
+    writes = sum(bool(item.get("path")) for item in results) if commit else 0
+    payload["written"] = writes
+    payload["partial"] = bool(writes and payload["failed"])
     if commit:
-        payload["index"] = _rebuild_overview(registry, bundle)
-        payload["next"] = "台账已写入；如需被问答检索，按日常维护流程增量索引"
+        payload["next"] = "已写入所列变更" if writes else "没有写入台账"
+        if writes:
+            _report_index(payload, registry, bundle)
     else:
         payload["next"] = "预览未落盘；确认后加 --assume-yes 写入"
     logger.log("dashboard_add", {"created": payload["created"], "failed": payload["failed"]})
@@ -524,6 +539,9 @@ def _apply_fill(
 ) -> list[str]:
     """把显式参数与交互答案应用到记录上，返回变更字段名。"""
     changed: list[str] = []
+    if "metric_aliases" in answers and record.metric_aliases != answers["metric_aliases"]:
+        record.metric_aliases = answers["metric_aliases"]
+        changed.append("metric_aliases")
     if name:
         record.name = name
         changed.append("name")
@@ -646,17 +664,25 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         return 2
 
     analysis_type = getattr(args, "analysis_type", None) or ""
-    classification_only = bool(analysis_type) and not any((
+    alias_input = getattr(args, "metric_aliases", None)
+    try:
+        mapping = parse_metric_aliases(alias_input) if alias_input else None
+    except ValueError as exc:
+        _emit_output("dashboard-fill", {"ok": False, "error": str(exc)}, pretty=args.pretty)
+        return 2
+    classification_only = bool(analysis_type) and mapping is None and not any((
         aliases, name, objects, domain, metrics, primary_metrics, status, sections,
     ))
     explicit = bool(
         aliases or name or objects or domain or metrics or primary_metrics
-        or status or sections or analysis_type
+        or status or sections or analysis_type or mapping is not None
     )
     commit = _write_allowed(args)
     base = registry.resolve(target)
     answers = {} if (explicit or not commit) else _collect_interactive(base)
 
+    if mapping is not None:
+        answers["metric_aliases"] = mapping
     candidate = copy.deepcopy(base)
     changed = _apply_fill(
         candidate, aliases=aliases, name=name, objects=objects, domain=domain,
@@ -674,10 +700,12 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         candidate.status = STATUS_ACTIVE
         changed.append("status")
         auto_active = True
+    if candidate == base:
+        changed = []
     problems = candidate.validate()
 
     record = candidate
-    if commit and not problems:
+    if commit and not problems and changed:
         def _mutate(rec: DashboardRecord) -> None:
             _apply_fill(
                 rec, aliases=aliases, name=name, objects=objects, domain=domain,
@@ -688,7 +716,7 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
                     and not rec.active_problems() and not rec.review_needed):
                 rec.status = STATUS_ACTIVE
 
-        record = registry.update(target, _mutate, touch_verified=not classification_only)
+        record = registry.update(target, _mutate, touch_verified=False)
     path = registry.path_of(record.id)
     payload = {
         "ok": not problems,
@@ -697,6 +725,7 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         "path": str(path) if path else "",
         "status": record.status,
         "changed": changed,
+        "metric_aliases": record.metric_aliases,
         "auto_activated": auto_active,
         "analysis_type": record.analysis_type,
         "analysis_type_label": analysis_type_label(record.analysis_type),
@@ -704,13 +733,14 @@ def handle_dashboard_fill(args: Any, bundle: Any, logger: Any) -> int:
         "problems": problems,
         "completeness": record.completeness(),
     }
-    if not problems and commit:
-        payload["index"] = _rebuild_overview(registry, bundle)
+    payload["written"] = bool(not problems and commit and changed)
+    if payload["written"]:
+        _report_index(payload, registry, bundle)
     else:
         payload["next"] = "确认无误后加 --assume-yes 写入"
     logger.log("dashboard_fill", {"id": record.id, "changed": len(changed)})
     _emit_output("dashboard-fill", payload, pretty=args.pretty)
-    return 0 if not problems else 1
+    return 0 if payload["ok"] else 1
 
 
 def handle_dashboard_list(args: Any, bundle: Any, logger: Any) -> int:
@@ -741,10 +771,15 @@ def handle_dashboard_list(args: Any, bundle: Any, logger: Any) -> int:
                 "review_needed": record.review_needed,
             }
         )
-    payload = {"ok": True, "total": len(items), "items": items}
+    missing = [p.name for p, _ in registry.unreadable_entries()]
+    links = [p.name for p in registry.symlinked_entries()]
+    duplicates = sorted(registry.duplicate_ids())
+    partial = bool(missing or links or duplicates)
+    payload = {"ok": not partial, "partial": partial, "total": len(items), "items": items,
+               "unreadable_entries": missing, "skipped_symlinks": links, "duplicate_ids": duplicates}
     logger.log("dashboard_list", {"total": len(items)})
     _emit_output("dashboard-list", payload, pretty=args.pretty)
-    return 0
+    return 1 if partial else 0
 
 
 _BROWSER_ADAPTERS = frozenset({"miaoda", "zloop", "browser"})
@@ -758,14 +793,14 @@ def _deep_verdict(captured: Any) -> tuple[str, str]:
     只有真正看到有内容的页面才算 ok——空白页、404、无权限页通常也有正文，
     不能据此把台账标成「可读」。
     """
-    if getattr(captured, "login_wall", False):
-        return "login", "需要登录（运行 iris browser-login）"
-    error = getattr(captured, "error", "") or ""
-    if error:
-        return "error", f"抓取失败: {error}"
+    from iris.dashboards.browser import capture_state
+
+    state = capture_state(captured)
+    if state != "ready":
+        return state, f"页面核查未成功: {state}"
     text = (getattr(captured, "text", "") or "").strip()
     title = (getattr(captured, "title", "") or "").strip()
-    if len(text) < _MIN_READABLE_CHARS:
+    if len(text) < _MIN_READABLE_CHARS and not getattr(captured, "tables", None):
         return "missing", f"页面内容为空或过短（{len(text)} 字），疑似未渲染/已删除"
     head = f"{title} {text[:200]}".lower()
     for hint in _MISSING_PAGE_HINTS:
@@ -774,8 +809,59 @@ def _deep_verdict(captured: Any) -> tuple[str, str]:
     return "ok", ""
 
 
+def _stamp_key(stamp: str) -> tuple[str, datetime] | None:
+    """Only compare like precision; never invent a missing year or day."""
+    for fmt in ("%Y-%m-%d", "%Y-%m", "%Y-%m-%d %H:%M"):
+        try:
+            return fmt, datetime.strptime(stamp, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _compare_stamp(recorded: str, observed: str, label: str) -> str:
+    if not observed or not label:
+        return "date_unknown"
+    new = _stamp_key(observed)
+    if recorded == observed:
+        return "period_unchanged" if new and new[0] == "%Y-%m" else "unchanged"
+    if not new:
+        return "incomparable"
+    if not recorded:
+        return "updatable"
+    old = _stamp_key(recorded)
+    if not old or old[0] != new[0]:
+        return "incomparable"
+    return "updatable" if new[1] > old[1] else "source_older"
+
+
+def _observe(record: DashboardRecord, observation: dict[str, str], problems: list[str],
+             fixes: list[str]) -> None:
+    from iris.dashboards.adapters import extract_data_stamp
+    from iris.dashboards.browser import probe as browser_probe
+
+    try:
+        # Slow shares render their date banner later than the generic probe budget.
+        captured = browser_probe(record.url, wait_ms=12_000)
+    except Exception as exc:  # optional dependency, network or IPC failure: continue batch
+        observation["status"] = "probe_failed"
+        problems.append(f"探测失败: {type(exc).__name__}")
+        return
+    verdict, detail = _deep_verdict(captured)
+    if verdict != "ok":
+        observation["status"] = verdict
+        problems.append(detail)
+        return  # transient session / policy errors do not change stored readability
+    stamp, label = extract_data_stamp(f"{captured.title}\n{captured.text}")
+    status = _compare_stamp(record.data_as_of, stamp, label)
+    observation.update(status=status, online=stamp, evidence_label=label)
+    fixes.append("access_readable:true")
+    if status == "updatable":
+        fixes.append(f"data_as_of:{stamp}")
+
+
 def _check_one(
-    record: DashboardRecord, *, deep: bool
+    record: DashboardRecord, *, deep: bool, observation: dict[str, str] | None = None
 ) -> tuple[list[str], list[str], list[str]]:
     """返回 (问题, 可自动修复项, 提示)。
 
@@ -806,27 +892,14 @@ def _check_one(
         notes.append(f"适配器为 {record.access_adapter or 'manual'}，跳过页面探测")
         return problems, fixes, notes
 
-    from iris.dashboards.browser import probe as browser_probe
-
-    captured = browser_probe(record.url)
-    verdict, detail = _deep_verdict(captured)
-    if verdict == "login":
-        problems.append(detail)
-        fixes.append("access_readable:false")
-    elif verdict in ("missing", "error"):
-        problems.append(detail)
-        # 只有历史上确实可读时才降级，避免把「从未读成功」写成 false
-        if record.access_readable == "true":
-            fixes.append("access_readable:false")
-    else:
-        fixes.append("access_readable:true")
-        if not record.data_as_of:
-            from iris.dashboards.adapters import _data_as_of
-
-            captured_value = _data_as_of(getattr(captured, "text", "") or "")
-            if captured_value:
-                problems.append(f"可回填 data_as_of={captured_value}")
-                fixes.append(f"data_as_of:{captured_value}")
+    if problems:
+        if observation is not None:
+            observation["status"] = "invalid_record"
+        return problems, fixes, notes
+    observed = observation if observation is not None else {}
+    _observe(record, observed, problems, fixes)
+    if observation is None and record.data_as_of:  # date advancement requires --freshness
+        fixes[:] = [fix for fix in fixes if not fix.startswith("data_as_of:")]
     return problems, fixes, notes
 
 
@@ -835,6 +908,10 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
     target = getattr(args, "dash_id", "") or args.subject or args.url
     records = [registry.resolve(target)] if target else registry.load()
     deep = bool(getattr(args, "deep", False))
+    freshness = bool(getattr(args, "freshness", False))
+    if freshness and not deep:
+        _emit_output("dashboard-check", {"ok": False, "error": "--freshness 需要 --deep"}, pretty=args.pretty)
+        return 2
     want_fix = bool(getattr(args, "fix", False))
     apply_fix = want_fix and _write_allowed(args)
 
@@ -848,7 +925,8 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
     fingerprints: Dict[str, str] = {}
     items: list[Dict[str, Any]] = []
     for record in records:
-        problems, fixes, notes = _check_one(record, deep=deep)
+        observation = {"status": "manual", "recorded": record.data_as_of, "online": "", "evidence_label": ""}
+        problems, fixes, notes = _check_one(record, deep=deep, observation=observation if freshness else None)
         if record.id in duplicate_ids:
             problems.append(f"id 重复：{len(duplicate_ids[record.id])} 个文件共用")
         if record.fingerprint:
@@ -859,7 +937,7 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
                 fingerprints[record.fingerprint] = record.id
 
         applied = False
-        blocked_reason = ""
+        blocked_reason = "存在歧义，未应用修复" if apply_fix and ambiguous else ""
         if apply_fix and fixes:
             if ambiguous:
                 blocked_reason = "存在无法解析/重复/符号链接台账，拒绝写入歧义数据"
@@ -871,7 +949,7 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
 
                     registry.update(
                         record.id,
-                        partial(_apply_fixes, fixes=fixes),
+                        partial(_apply_fixes, fixes=fixes, expected_url=record.url, expected_stamp=record.data_as_of),
                         touch_verified=True,
                     )
                     applied = True
@@ -887,6 +965,8 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
             "notes": notes,
             "complete": not problems,
         }
+        if freshness:
+            item["freshness"] = observation
         if want_fix and not applied and fixes:
             item["fixes_pending"] = True
         if blocked_reason:
@@ -912,11 +992,14 @@ def handle_dashboard_check(args: Any, bundle: Any, logger: Any) -> int:
     }
     if want_fix and not apply_fix:
         payload["next"] = "确认后加 --assume-yes 应用安全回填"
-    if apply_fix and not ambiguous:
-        payload["index"] = _rebuild_overview(registry, bundle)
+    writes = sum(1 for item in items if item["fixes_applied"])
+    payload["written"] = writes
+    payload["partial"] = bool(ambiguous or with_issues and with_issues < len(items))
+    if writes:
+        _report_index(payload, registry, bundle)
     logger.log("dashboard_check", {"checked": len(items), "ok": ok})
     _emit_output("dashboard-check", payload, pretty=args.pretty)
-    return 0 if ok else 1
+    return 0 if payload["ok"] else 1
 
 
 def _audit_outbound(bundle: Any) -> list[str]:
@@ -979,7 +1062,10 @@ def _audit_outbound(bundle: Any) -> list[str]:
     return warnings
 
 
-def _apply_fixes(record: DashboardRecord, fixes: list[str]) -> None:
+def _apply_fixes(record: DashboardRecord, fixes: list[str], *, expected_url: str,
+                 expected_stamp: str) -> None:
+    if record.url != expected_url or record.data_as_of != expected_stamp:
+        raise DashboardRegistryError("台账链接或日期已变化，请重新核查")
     for fix in fixes:
         if fix == "access_readable:true":
             record.access_readable = "true"
@@ -1001,11 +1087,23 @@ def _rebuild_overview(registry: Registry, bundle: Any) -> str:
         return f"failed: {type(exc).__name__}"
 
 
+def _report_index(payload: Dict[str, Any], registry: Registry, bundle: Any) -> None:
+    index = _rebuild_overview(registry, bundle)
+    payload["index"] = index
+    if index.startswith("failed:"):
+        payload.update(ok=False, partial=True, next="原件已写入但索引重建失败；请核查后重建索引")
+
+
 def handle_dashboard_overview(args: Any, bundle: Any, logger: Any) -> int:
     from iris.dashboards.overview import write_overview
 
     registry = Registry.from_bundle(bundle)
-    written = write_overview(registry, bundle)
+    try:
+        written = write_overview(registry, bundle)
+    except (DashboardRegistryError, OSError) as exc:
+        _emit_output("dashboard-overview", {"ok": False, "partial": True, "written": False,
+                     "error": _safe_message(exc)}, pretty=args.pretty)
+        return 1
     records = [r for r in registry.load() if r.status != STATUS_DEAD]
     payload = {
         "ok": True,
@@ -1030,6 +1128,7 @@ def handle_dashboard_archive(args: Any, bundle: Any, logger: Any) -> int:
     commit = _write_allowed(args)
     record = registry.resolve(target)
     if not commit:
+        registry.path_of(record.id)  # reject duplicate id in preview too
         payload = {
             "ok": True,
             "mode": "preview",
@@ -1043,7 +1142,8 @@ def handle_dashboard_archive(args: Any, bundle: Any, logger: Any) -> int:
     def _mark_dead(rec: DashboardRecord) -> None:
         rec.status = STATUS_DEAD
 
-    registry.update(target, _mark_dead)
+    if record.status != STATUS_DEAD:
+        registry.update(target, _mark_dead, touch_verified=False)
     path = registry.path_of(record.id)
     payload = {
         "ok": True,
@@ -1052,22 +1152,19 @@ def handle_dashboard_archive(args: Any, bundle: Any, logger: Any) -> int:
         "path": str(path) if path else "",
         "status": STATUS_DEAD,
     }
-    payload["index"] = _rebuild_overview(registry, bundle)
+    payload["written"] = record.status != STATUS_DEAD
+    if payload["written"]:
+        _report_index(payload, registry, bundle)
     logger.log("dashboard_archive", {"id": record.id})
     _emit_output("dashboard-archive", payload, pretty=args.pretty)
-    return 0
+    return 0 if payload["ok"] else 1
 
 
 def handle_browser_login(args: Any, bundle: Any, logger: Any) -> int:
+    from iris.dashboards import server
     from iris.dashboards.browser import (
-        PURPOSE_DEVICE,
-        BrowserUnavailable,
-        OriginNotAllowed,
-        device_code_from_text,
-        ensure_allowed_url,
-        is_allowed_url,
-        redact_url,
-        wait_for_login,
+        PURPOSE_LOGIN, BrowserUnavailable, OriginNotAllowed,
+        ensure_allowed_url, redact_url, wait_for_login,
     )
 
     platform = (getattr(args, "platform", "") or "").strip().lower()
@@ -1082,53 +1179,31 @@ def handle_browser_login(args: Any, bundle: Any, logger: Any) -> int:
         )
         return 2
     try:
-        ensure_allowed_url(url)
+        ensure_allowed_url(url, purpose=PURPOSE_LOGIN)
     except OriginNotAllowed as exc:
         _emit_output(
             "browser-login",
             {
                 "ok": False,
                 "error": f"origin_not_allowed: {exc}",
-                "hint": "把该主机加入 IRIS_DASHBOARD_ALLOWED_HOSTS 后再试",
+                "hint": "请核对是否为已批准的看板或登录主机，不要扩大取数白名单",
             },
             pretty=args.pretty,
         )
         return 2
 
-    reported: dict[str, str] = {}
-
-    def _on_code(code: str, link: str) -> None:
-        reported["code"] = code
-        # 授权链接只在该用途的主机获批时才对外展示，避免把未知域直接抛给用户
-        if link and is_allowed_url(link, PURPOSE_DEVICE):
-            reported["link"] = link
-            print(f"[device-auth] 授权码 {code}，授权链接 {link}", flush=True)
-            return
-        reported["link"] = ""
-        if link:
-            print(f"[device-auth] 授权码 {code}（授权链接主机未获批，已隐去）", flush=True)
-        else:
-            print(f"[device-auth] 授权码 {code}", flush=True)
-
     try:
-        captured = wait_for_login(url, on_code=_on_code)
-    except BrowserUnavailable as exc:
-        _emit_output(
-            "browser-login", {"ok": False, "error": str(exc)}, pretty=args.pretty
-        )
+        if server.running() is not None:
+            _emit_output("browser-login", {"ok": False, "reason": "resident_window_active",
+                         "hint": "请在现有常驻窗口完成平台登录，不会另开会话"}, pretty=args.pretty)
+            return 2
+        captured = wait_for_login(url)
+    except (BrowserUnavailable, server.BrowserServerError) as exc:
+        _emit_output("browser-login", {"ok": False, "error": str(exc)}, pretty=args.pretty)
         return 1
-
-    code = reported.get("code") or device_code_from_text(captured.text)[0]
-    link = reported.get("link") or device_code_from_text(captured.text)[1]
     payload = {
-        "ok": captured.ok,
-        "url": redact_url(captured.url),
-        "title": captured.title,
-        "login_wall": captured.login_wall,
-        "device_code": code,
-        "device_link": link,
-        "error": captured.error,
-        "hint": "已等待登录完成；若仍为 False，请重跑并在窗口内完成扫码 / 设备授权",
+        "ok": captured.ok, "url": redact_url(captured.url), "login_wall": captured.login_wall,
+        "hint": "登录仅在专用浏览器窗口中进行；不会显示设备码或授权链接",
     }
     logger.log("browser_login", {"ok": captured.ok})
     _emit_output("browser-login", payload, pretty=args.pretty)
@@ -1142,6 +1217,66 @@ def _default_login_url(platform: str) -> str:
     return default_login_url(platform)
 
 
+def handle_browser_serve(args: Any, bundle: Any, logger: Any) -> int:
+    """启动常驻浏览器（阻塞）。登录一次后，多个看板查询复用同一进程。"""
+    import asyncio
+
+    from iris.dashboards import server as browser_server
+
+    try:
+        info = browser_server.running()
+        if info is not None:
+            _emit_output("browser-serve", {"ok": True, "already_running": True,
+                         "headed": info.headed}, pretty=args.pretty)
+            return 0
+        profile = getattr(args, "browser_profile", "") or ""
+        return asyncio.run(browser_server.serve(
+            headed=not bool(getattr(args, "headless", False)),
+            profile=Path(profile).expanduser() if profile else None,
+            start_url=getattr(args, "url", "") or "",
+        ))
+    except browser_server.BrowserServerError as exc:
+        _emit_output("browser-serve", {"ok": False, "error": str(exc)}, pretty=args.pretty)
+        return 2
+
+
+def handle_browser_stop(args: Any, bundle: Any, logger: Any) -> int:
+    from iris.dashboards import server as browser_server
+
+    try:
+        stopped = browser_server.stop()
+    except browser_server.BrowserServerError as exc:
+        _emit_output("browser-stop", {"ok": False, "error": str(exc)}, pretty=args.pretty)
+        return 2
+    _emit_output("browser-stop", {"ok": True, "stopped": stopped}, pretty=args.pretty)
+    return 0
+
+
+def handle_browser_status(args: Any, bundle: Any, logger: Any) -> int:
+    from iris.dashboards import server as browser_server
+
+    try:
+        info = browser_server.running()
+    except browser_server.BrowserServerError as exc:
+        _emit_output("browser-status", {"ok": False, "error": str(exc)}, pretty=args.pretty)
+        return 2
+    payload: Dict[str, Any] = {"ok": True, "running": info is not None,
+                               "headed": info.headed if info else None}
+    if url := getattr(args, "probe", ""):
+        from iris.dashboards.browser import capture_state, is_allowed_url
+
+        if not info:
+            state = "not_running"
+        elif not is_allowed_url(url):
+            state = "client_origin_not_allowed"
+        else:
+            captured = browser_server.capture_via_server(url)
+            state = capture_state(captured) if captured is not None else "not_running"
+        payload.update(probe_state=state, ok=state == "ready")
+    _emit_output("browser-status", payload, pretty=args.pretty)
+    return 0 if payload["ok"] else 1
+
+
 DASHBOARD_HANDLERS = {
     "dashboard-add": handle_dashboard_add,
     "dashboard-fill": handle_dashboard_fill,
@@ -1150,4 +1285,7 @@ DASHBOARD_HANDLERS = {
     "dashboard-overview": handle_dashboard_overview,
     "dashboard-archive": handle_dashboard_archive,
     "browser-login": handle_browser_login,
+    "browser-serve": handle_browser_serve,
+    "browser-stop": handle_browser_stop,
+    "browser-status": handle_browser_status,
 }

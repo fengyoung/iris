@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from iris.dashboards.browser import capture
+from iris.dashboards.browser import BrowserUnavailable, capture, capture_state
+from iris.dashboards.freshness import extract_data_stamp as extract_data_stamp, generated_stamp
 from iris.dashboards.models import DashboardRecord
 
 REASON_LOGIN = "login_required"
@@ -30,7 +31,19 @@ REASON_STALE_PERIOD = "stale_period"
 REASON_ROW_MISSING = "row_not_found"
 
 REASON_LABELS: dict[str, str] = {
-    REASON_LOGIN: "浏览器会话已失效，需重新登录（iris browser login）",
+    REASON_LOGIN: "请在现有专用窗口完成平台登录（勿另开会话）",
+    "origin_not_allowed": "常驻进程未获准访问该主机",
+    "client_origin_not_allowed": "调用侧未配置此访问主机",
+    "origin_not_allowed_after_redirect": "跳转目的地未获准",
+    "preview_pending": "页面仍在准备预览，等待预算已用完",
+    "redirect_mismatch": "最终页面不是请求的分享页",
+    "permission_denied": "平台提示无权限",
+    "no_evidence": "页面未呈现有效数据",
+    "network_error": "页面读取失败，未获得数据",
+    "server_unavailable": "常驻浏览器不可用",
+    "lock_unavailable": "浏览器配置正被占用",
+    "server_capture_failed": "常驻浏览器未完成读取",
+    "browser_unavailable": "未安装或无法启动专用浏览器",
     REASON_TIMEOUT: "抓取超时，页面未在限定时间内渲染完成",
     REASON_NO_ADAPTER: "该平台暂未接入取数通道",
     REASON_MANUAL: "该看板需人工提供数据（导出或截图）",
@@ -96,6 +109,10 @@ def _period_from_text(text: str) -> str:
     """按「年+月 > 年 > 季度 > 月」的优先级取期间，避免把 2026 年 11 月截成 2026 年。"""
     source = text or ""
     for pattern, build in (
+        (r"(20\d{2})[-/.年]\s*(\d{1,2})[-/.月]\s*(\d{1,2})(?:日)?", lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}"),
+        (r"(20\d{2})\s*年?\s*(Q[1-4]|第?[1-4]季度)", lambda m: f"{m[1]}年{m[2]}"),
+        (r"(?:近|最近)?\s*(\d+)\s*天", lambda m: f"{m[1]}天"),
+        (r"(20\d{2})[-/](\d{1,2})", lambda m: f"{m[1]}-{int(m[2]):02}"),
         (r"(20\d{2})\s*年\s*(\d{1,2})\s*月", lambda m: f"{m.group(1)}年{m.group(2)}月"),
         (r"(20\d{2})\s*年", lambda m: f"{m.group(1)}年"),
         (r"(第?\s*[1-4]\s*季度|Q[1-4])", lambda m: m.group(1).replace(" ", "")),
@@ -153,6 +170,9 @@ class Snapshot:
     captured_at: str = field(
         default_factory=lambda: datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     )
+
+    generated_at: str = ""
+    data_stamp_label: str = ""
 
     # ── 表格布局解析 ────────────────────────────────────────
 
@@ -213,11 +233,14 @@ class Snapshot:
                     if position >= len(cells):
                         break
                     value = (cells[position] or "").strip()
+                    lines = value.splitlines()
+                    if len(lines) > 1 and all(line.strip().startswith(("占 ", "=", "＝")) for line in lines[1:]):
+                        value = lines[0].strip()
                     if not _is_number(value):
                         continue
                     base_unit = units[position] if position < len(units) else ""
                     unit = "" if value.endswith("%") else _unit_for_label(label, base_unit)
-                    period = _period_from_text(column) or self.data_as_of
+                    period = _period_from_text(column) or _period_from_text(label)
                     facts.append(
                         EvidenceFact(
                             label=label,
@@ -309,35 +332,28 @@ def _default_column(facts: list[EvidenceFact]) -> list[EvidenceFact]:
 
 
 def _data_as_of(text: str) -> str:
-    source = text or ""
-    match = _DATA_AS_OF_RE.search(source)
-    if match:
-        return match.group(1)
-    period = _PERIOD_RE.search(source)
-    if period:
-        return f"{period.group(1)}-{int(period.group(2)):02d}"
-    return ""
+    return extract_data_stamp(text)[0]
 
 
 def _classify(captured: Any) -> Unreadable | None:
-    if captured.login_wall:
-        return Unreadable(REASON_LOGIN)
-    if "timeout" in captured.error.lower():
-        return Unreadable(REASON_TIMEOUT, captured.error)
-    if captured.error:
-        return Unreadable(REASON_STRUCTURE, captured.error)
-    return None
+    state = capture_state(captured)
+    return None if state == "ready" else Unreadable(state)
 
 
 def _fetch_browser(
     record: DashboardRecord, clicks: list[str]
 ) -> Snapshot | Unreadable:
-    captured = capture(record.url, clicks=clicks, wait_ms=8_000)
+    try:
+        captured = capture(record.url, clicks=clicks, wait_ms=8_000)
+    except BrowserUnavailable:
+        return Unreadable("browser_unavailable")
     failure = _classify(captured)
     if failure is not None:
         return failure
     if not captured.tables and not captured.text.strip():
         return Unreadable(REASON_STRUCTURE, "页面无文本与表格")
+    page_text = f"{captured.title}\n{captured.text}"
+    cutoff, label = extract_data_stamp(page_text)
     return Snapshot(
         dashboard_id=record.id,
         url=record.url,
@@ -345,7 +361,7 @@ def _fetch_browser(
         source=record.access_adapter or "browser",
         tables=captured.tables,
         text=captured.text,
-        data_as_of=_data_as_of(captured.text),
+        data_as_of=cutoff, data_stamp_label=label, generated_at=generated_stamp(page_text),
     )
 
 

@@ -1,6 +1,8 @@
 """GUI orchestration. Audio and network work never execute in the Qt thread."""
 from __future__ import annotations
 
+import copy
+import re
 import multiprocessing as mp
 import queue
 import threading
@@ -12,7 +14,7 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from .capture_attempt import CaptureAttempt
-from .correction import CorrectionService
+from .correction import CorrectionService, RISK_LABELS
 from .dialogs import SettingsDialog, available_key
 from .export import export_session
 from .knowledge import KnowledgeStore, RuleStore, extract_rule_candidates
@@ -106,6 +108,10 @@ class Controller(QObject):
         self._prepare_queue = queue.Queue(maxsize=256)
         threading.Thread(target=self._prepare_tasks, daemon=True).start()
         self._connect()
+        self._install_briefing()
+        self._device_ready = None
+        self._readiness_models = {}
+        self.refresh_devices()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(60)
@@ -114,6 +120,21 @@ class Controller(QObject):
         self.retry_timer.start(30000)
         threading.Thread(target=self._prepare, daemon=True).start()
         self._init_service()
+
+    def _install_briefing(self):
+        from .ui import MainWindow
+        from .briefing_coordinator import BriefingCoordinator
+        self.briefing = None
+        if isinstance(self.window, MainWindow):
+            self.briefing = BriefingCoordinator(self.window, self._briefing_service_factory)
+            self.briefing.dock.material_source = lambda: (self.session.id, self.index if self._index_ready else None)
+            self.window.projector_changed.connect(self.briefing.set_projector)
+
+    def _briefing_service_factory(self, callback):
+        from .briefing_service import BriefingService
+        key = available_key()
+        return (BriefingService(key, callback, model=self.settings.get('deepseek_model', 'deepseek-flash'))
+                if key else None)
 
     def _connect(self):
         for signal, slot in [(self.window.start_requested, self.start),
@@ -127,10 +148,17 @@ class Controller(QObject):
             signal.connect(slot)
         if hasattr(self.window, 'retry_correction_requested'):
             self.window.retry_correction_requested.connect(self.retry_correction)
+        if hasattr(self.window, 'review_correction_requested'):
+            self.window.review_correction_requested.connect(self.review_correction_candidate)
         if hasattr(self.window, 'new_meeting_requested'):
             self.window.new_meeting_requested.connect(self.start_new_meeting)
         if hasattr(self.window, 'boundary_stats_requested'):
             self.window.boundary_stats_requested.connect(self.show_boundary_statistics)
+        if hasattr(self.window, 'refresh_devices_requested'):
+            self.window.refresh_devices_requested.connect(self.refresh_devices)
+        if hasattr(self.window, 'capture_wait_requested'):
+            self.window.capture_wait_requested.connect(self.continue_waiting)
+            self.window.capture_abort_requested.connect(self.abort_capture)
         if hasattr(self.window, 'statistics_requested'):
             self.window.statistics_requested.connect(self.show_statistics)
         if hasattr(self.window, 'speakers_requested'):
@@ -172,11 +200,16 @@ class Controller(QObject):
         ids = [None, *self.session.speaker_names]
         labels = ['未确定（人工确认）', *[
             f'{index}. {name}' for index, name in enumerate(self.session.speaker_names.values(), 1)]]
+        session = self.session
+        current = session.segments[sid].speaker_id
         label, accepted = QInputDialog.getItem(self.window, '修改本段说话人',
                                                '只修改本段，之后不会被自动判断覆盖：',
-                                               labels, 0, False)
-        if accepted:
-            segment = self.session.assign_speaker(sid, ids[labels.index(label)])
+                                               labels, ids.index(current) if current in ids else 0, False)
+        if accepted and session is self.session and sid in session.segments:
+            selected = ids[labels.index(label)]
+            if selected == current:
+                return
+            segment = session.assign_speaker(sid, selected)
             self.window.upsert_segment(segment.view())
             self._refresh_reading_groups()
 
@@ -212,14 +245,71 @@ class Controller(QObject):
         dialog = StatsDialog(self._stats, self._statistics_snapshot, self.window)
         dialog.exec()
 
+    def refresh_devices(self):
+        """Enumerate/inspect off the GUI thread; never open a device or read a key here."""
+        if self._closing:
+            return False
+        if getattr(self, '_device_refreshing', False):
+            self._refresh_again = True
+            return False
+        self._device_refreshing = True
+        settings = dict(self.settings)
+
+        def worker():
+            try:
+                from .audio import list_devices
+                devices = list_devices()
+            except Exception:
+                devices = []
+            try:
+                from .audio import validate_model
+                validate_model(settings.get('model_path') or '')
+                asr = True
+            except (ValueError, OSError, TypeError):
+                asr = False
+            try:
+                vad = bool(resolve_vad_model_path(settings.get('vad_model_path')))
+                enabled = settings.get('speakers_enabled', False)
+                speaker = ('ready' if resolve_speaker_model_path(settings.get('speaker_model_path'))
+                           else 'missing') if enabled else 'off'
+            except (ValueError, OSError, TypeError):
+                vad, speaker = False, 'missing'
+            self.results.put({'type': 'device_check', 'devices': devices,
+                              'models': {'asr_model_available': asr, 'vad_model_available': vad,
+                                         'speaker_mode': speaker}})
+        threading.Thread(target=worker, name='caption-device-refresh', daemon=True).start()
+        return True
+
+    def _finish_device_check(self, event):
+        self._device_refreshing = False
+        self._device_ready = bool(event['devices'])
+        self._readiness_models = event['models']
+        self.window.set_devices(event['devices'])
+        self._show_readiness()
+        if getattr(self, '_refresh_again', False):
+            self._refresh_again = False
+            self.refresh_devices()
+
+    def _show_readiness(self):
+        if hasattr(self.window, 'set_readiness'):
+            self.window.set_readiness(self.readiness_summary())
+
+    def readiness_summary(self):
+        models = getattr(self, '_readiness_models', {})
+        device = getattr(self, '_device_ready', None)
+        state = 'checking' if device is None else 'ready'
+        if device is False or any(value is False for value in (
+                models.get('asr_model_available'), models.get('vad_model_available'))):
+            state = 'blocked'
+        elif models.get('speaker_mode') == 'missing':
+            state = 'warning'
+        return {'state': state, 'device_available': device, 'microphone_permission': 'unknown',
+                'asr_model_available': models.get('asr_model_available'),
+                'vad_model_available': models.get('vad_model_available'),
+                'speaker_mode': models.get('speaker_mode', 'off'),
+                'cloud_correction': 'ready' if self.service else 'unconfigured'}
+
     def _prepare(self):
-        try:
-            import sounddevice as sd
-            devices = [{'index': i, 'name': d['name']} for i, d in enumerate(sd.query_devices())
-                       if d['max_input_channels'] > 0]
-            self.results.put({'type': 'devices', 'devices': devices})
-        except Exception:
-            self.results.put({'type': 'status', 'message': '设备初始化未完成，请检查设置。'})
         try:
             index = MaterialIndex(self.settings.get('embedding_model_path') or None)
             retained = index.load_retained(data_dir() / 'materials')
@@ -273,6 +363,8 @@ class Controller(QObject):
             self.service = None
         if not self.service:
             self.window.set_status('就绪 · 未配置可用 DeepSeek，仅本地词典校正')
+        if hasattr(type(self.window), 'set_readiness'):
+            self._show_readiness()
 
     def _set_capture_state(self, state, *, pending=None):
         self.capture_state = state
@@ -337,9 +429,12 @@ class Controller(QObject):
             attempt.id_base = max((int(i) for i in session.segments if i.isdecimal()), default=0)
             attempt.id_base = max(attempt.id_base, getattr(self, '_capture_id_end', 0))
         self._attempt = attempt
+        self._capture_phase = 'load'
+        self._capture_slow = False
         self._audio_failure = self._audio_deadline = None
         self._audio_terminated = False
         self._set_capture_state('loading')
+        self._arm_audio_deadline(15)
         try:
             self._spawn_capture(attempt, path, vad_path)
         except Exception:
@@ -376,6 +471,8 @@ class Controller(QObject):
                 self.service.cancel(self.session.id)
             self._update_statistics(flush=True)
             self.session = attempt.session
+            if not attempt.replacing:
+                self._sync_meeting_title()
             self._stats_started_at = datetime.now(timezone.utc).isoformat()
             self._update_statistics()
             if attempt.replacing:
@@ -386,6 +483,8 @@ class Controller(QObject):
             self.window.clear_segments()
             self._capture_clock_end = self._capture_id_end = 0
         self._meeting_started = attempt.ready = True
+        if briefing := getattr(self, 'briefing', None):
+            briefing.ready(self.session.id, attempt.resume)
         if hasattr(self.window, 'set_speakers_enabled'):
             self.window.set_speakers_enabled(self.session.speakers_enabled)
         if attempt.speaker_status:
@@ -455,7 +554,26 @@ class Controller(QObject):
             return
         if not self.process.is_alive():
             return
-        self._audio_failure = getattr(self, '_audio_failure', None) or '收音处理超时，已中断；已有文字已保留，请确认未完成句段。'
+        if not getattr(self, '_audio_failure', None) and not getattr(self, '_capture_slow', False):
+            self._capture_slow = True
+            self._audio_deadline = time.monotonic() + 45
+            message = '准备或收尾耗时较长，可继续等待，或保留已有文字并结束。'
+            self.window.set_status(message)
+            if hasattr(self.window, 'set_capture_wait'):
+                self.window.set_capture_wait(True, message)
+            return
+        self.abort_capture()
+
+    def continue_waiting(self):
+        if not getattr(self, '_capture_slow', False) or self._audio_failure:
+            return
+        self._audio_deadline = time.monotonic() + 45
+        self.window.set_status('正在继续等待；已识别内容仍可保留。')
+
+    def abort_capture(self):
+        if not self.process or not self.process.is_alive():
+            return
+        self._audio_failure = getattr(self, '_audio_failure', None) or '收音已中断，已保留已有文字；未完成句段可应急导出。'
         self._interrupt_audio()
         if getattr(self, '_audio_terminated', False):
             self.process.kill()
@@ -465,6 +583,8 @@ class Controller(QObject):
         self._audio_deadline = time.monotonic() + 1
         self._set_capture_state('stopping')
         self.window.set_status(self._audio_failure)
+        if hasattr(self.window, 'set_capture_wait'):
+            self.window.set_capture_wait(False, '')
 
     def _record_exit_failure(self):
         if getattr(self, '_audio_failure', None):
@@ -484,6 +604,9 @@ class Controller(QObject):
                 self.process.close()
             except (ValueError, OSError):
                 pass
+        self._capture_slow = False
+        if hasattr(self.window, 'set_capture_wait'):
+            self.window.set_capture_wait(False, '')
         self.process = self._attempt = None
         if getattr(self, '_audio_pump_stop', None) is not None:
             self._audio_pump_stop.set()
@@ -505,7 +628,7 @@ class Controller(QObject):
             command = 'resume' if self.capture_state == 'paused' else 'pause'
             if self._command(command):
                 self._set_capture_state(self.capture_state, pending=command)
-                self._arm_audio_deadline(10)
+                self._arm_audio_deadline(15)
                 self.window.set_status('正在继续收音…' if command == 'resume' else '正在暂停并处理当前句段…')
 
     def stop(self):
@@ -523,7 +646,9 @@ class Controller(QObject):
             return False
         self._update_statistics(flush=True)
         self._set_capture_state('stopping')
-        self._arm_audio_deadline(10)
+        self._capture_slow = False
+        self._audio_deadline = None
+        self._arm_audio_deadline(15)
         self.window.set_status('正在结束收音并处理最后句段…')
         return True
 
@@ -578,6 +703,8 @@ class Controller(QObject):
         if segment:
             if event['type'] == 'final':
                 self._schedule(segment)
+                if briefing := getattr(self, 'briefing', None):
+                    briefing.final(segment.view())
                 self._update_statistics(segment)
             self.window.upsert_segment(segment.view())
 
@@ -605,6 +732,8 @@ class Controller(QObject):
                 self.window.upsert_segment(segment.view())
         elif kind == 'task_ready':
             self._task_ready(event['task'])
+        elif kind == 'device_check':
+            self._finish_device_check(event)
         elif kind == 'devices':
             self.window.set_devices(event['devices'])
         elif kind == 'index_ready':
@@ -662,9 +791,13 @@ class Controller(QObject):
             expected = {'pause': 'paused', 'resume': 'recording'}.get(self._capture_pending)
             if expected and state != expected:
                 return
-            self._audio_deadline = None
+            if state != 'loading':
+                self._audio_deadline = None
+                self._capture_slow = False
+                if hasattr(self.window, 'set_capture_wait'):
+                    self.window.set_capture_wait(False, '')
             self._set_capture_state(state)
-            message = {'loading': '正在加载语音模型…', 'recording': '正在收音', 'paused': '已暂停'}[state]
+            message = {'loading': '正在打开麦克风…' if event.get('phase') == 'microphone' else '正在加载语音模型…', 'recording': '正在收音', 'paused': '已暂停'}[state]
         elif kind == 'status' and state in {'loading', 'recording', 'paused'}:
             return
         if kind == 'stopped' or (kind == 'status' and state == 'paused'):
@@ -684,6 +817,31 @@ class Controller(QObject):
             return
         self.window.set_status(message)
 
+    def review_correction_candidate(self, sid):
+        from PySide6.QtCore import Qt
+        session = self.session
+        segment = session.segments.get(sid)
+        if not segment or segment.status != 'correction_review':
+            return
+        revision = segment.revision
+        dialog = QMessageBox(self.window)
+        dialog.setWindowTitle('核对关键改动')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText('候选可能改变：' + '、'.join(RISK_LABELS[x] for x in segment.correction_risks))
+        dialog.setInformativeText(f'原文：{segment.raw}\n\n候选：{segment.correction_candidate}')
+        accept = dialog.addButton('采用候选', QMessageBox.ButtonRole.AcceptRole)
+        reject = dialog.addButton('保留原文', QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton('稍后核对', QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        chosen = dialog.clickedButton()
+        if session is not self.session or chosen not in (accept, reject):
+            return
+        segment = session.resolve_candidate(sid, revision, chosen == accept)
+        if segment:
+            self.window.upsert_segment(segment.view())
+            self._update_statistics(segment)
+
     def _schedule(self, segment):
         bundle = self.knowledge.active_bundle()
         segment.dictionary_text = self.rules.apply(segment.raw, bundle.get('replacements', {}))
@@ -699,7 +857,7 @@ class Controller(QObject):
         context.reverse()
         # Snapshot background on the GUI thread; retrieval itself happens in a background thread.
         base = dict(session_id=self.session.id, segment_id=segment.id, revision=segment.revision,
-                    text=segment.dictionary_text, context=context,
+                    text=segment.dictionary_text, context=context if self.settings.get('correction_include_context') is True else [],
                     rules_prompt='\n'.join(bundle.get('rules', [])),
                     protected_terms=list(bundle.get('protected_terms', [])),
                     background=self.background)
@@ -720,7 +878,7 @@ class Controller(QObject):
             if base['session_id'] != self.session.id:
                 continue
             try:
-                references = snapshot.search(base['text'])
+                references = snapshot.search(base['text']) if snapshot is not None else []
             except Exception:
                 references = []
             if not self._closing:
@@ -740,7 +898,11 @@ class Controller(QObject):
             self._correction_status(segment, 'local')
             return
         try:
-            accepted = self.service.submit(task)
+            outbound = dict(task)
+            for field, empty in [('context', []), ('references', []), ('background', '')]:
+                if field in outbound and self.settings.get('correction_include_' + field) is not True:
+                    outbound[field] = empty
+            accepted = self.service.submit(outbound)
         except (ValueError, RuntimeError):
             self.retry_tasks.pop(sid, None)
             self._correction_status(segment, 'error')
@@ -815,7 +977,8 @@ class Controller(QObject):
     def show_settings(self):
         previous_model = self.settings.get('embedding_model_path')
         try:
-            if not SettingsDialog(self.window).exec():
+            dialog = SettingsDialog(self.window)
+            if not dialog.exec():
                 return
             settings = read_settings()
         except (PersistenceError, OSError):
@@ -823,11 +986,23 @@ class Controller(QObject):
                                 '设置文件可能已损坏、不可访问或来自更新版本。原文件未被重置；'
                                 '请检查读取权限、恢复备份或使用匹配版本。')
             return
+        credentials_changed = (dialog.key_changed is True or
+                               self.settings.get('deepseek_model', 'deepseek-flash') !=
+                               settings.get('deepseek_model', 'deepseek-flash'))
+        controls = ('correction_include_context', 'correction_include_references',
+                    'correction_include_background')
+        cloud_changed = credentials_changed or any((self.settings.get(k) is True) !=
+                                                    (settings.get(k) is True) for k in controls)
         self.settings = settings
         if previous_model != self.settings.get('embedding_model_path'):
             self._reload_embeddings()
-        self._init_service()
-        self.retry_pending()
+        if cloud_changed:
+            self._init_service()
+            self.retry_pending()
+        if credentials_changed and (briefing := getattr(self, 'briefing', None)):
+            briefing.configuration_changed()
+        if hasattr(type(self.window), 'set_readiness'):
+            self.refresh_devices()
 
     def show_materials(self):
         if not self._index_ready:
@@ -838,17 +1013,30 @@ class Controller(QObject):
                                  parent=self.window, retained_ids=self.retained_ids)
         fields = dict(line.split('：', 1) for line in self.background.splitlines() if '：' in line)
         dialog.set_background(fields.get('主题', ''), fields.get('参会人', ''), fields.get('项目', ''))
+        bound_session = self.session
         self._material_dialog = dialog
+        self._material_session = bound_session
         dialog.exec()
         self._material_dialog = None
+        if self.session is not bound_session:
+            return
         self.background = dialog.background
+        self._sync_meeting_title()
         self.retained_ids = set(dialog.retained_ids)
         self.session.background_version += 1
 
     def _background_changed(self, *args):
+        if getattr(self, '_material_session', self.session) is not self.session:
+            return
         if self._material_dialog is not None:
             self.background = self._material_dialog.background
+            self._sync_meeting_title()
         self.session.background_version += 1
+
+    def _sync_meeting_title(self):
+        topic = next((line.partition('：')[2].strip() for line in self.background.splitlines()
+                      if line.startswith('主题：')), '')
+        self.session.title = topic[:160] or '未命名会议'
 
     def import_knowledge(self):
         from .knowledge_dialog import KnowledgeDialog
@@ -858,7 +1046,7 @@ class Controller(QObject):
 
     def edit(self, sid, text):
         segment = self.session.segments.get(sid)
-        if not segment or segment.status == 'partial':
+        if not segment or segment.status == 'partial' or not text.strip():
             return
         self.tasks.pop(sid, None)
         self.retry_tasks.pop(sid, None)
@@ -890,37 +1078,43 @@ class Controller(QObject):
                 return
             self.window.set_status('正在结束收音并收集最后句段，完成后保存退出…')
             return
+        session = self.session
+        snapshot = copy.deepcopy(session)
+        live = self.process is not None
+        if self.window.closing_after_save and not self.window.prepare_close_export():
+            self.window.cancel_pending_close()
+            return
         extension = 'md' if kind == 'markdown' else 'srt'
-        path, _ = QFileDialog.getSaveFileName(self.window, '保存会议文字', f'声笺会议.{extension}',
+        name = re.sub(r'[/\\:*?"<>|\x00-\x1f\x7f]', '_', snapshot.title or '').strip(' .')[:80] or '声笺会议'
+        path, _ = QFileDialog.getSaveFileName(self.window, '保存会议文字', f'{name}.{extension}',
                                              f'会议文件 (*.{extension})')
         if not path:
             self.window.cancel_pending_close()
             return
         try:
-            if self.window.closing_after_save and not self.window.prepare_close_export():
-                self.window.cancel_pending_close()
-                self.window.set_status('收音状态已变化，请重新保存退出。')
-                return
-            live = self.process is not None
             emergency = kind == 'srt' and mode == 'emergency'
             if live or emergency:
-                export_session(self.session, Path(path), kind, 'raw' if emergency else mode,
+                export_session(snapshot, Path(path), kind, 'raw' if emergency else mode,
                                live_snapshot=live, include_unfinalized=emergency)
             else:
-                export_session(self.session, Path(path), kind, mode)
-            if kind == 'markdown' and not live:
+                export_session(snapshot, Path(path), kind, mode)
+            # A native file dialog runs a nested event loop. Only acknowledge the bound snapshot.
+            unchanged = self.session is session and session == snapshot
+            if kind == 'markdown' and not live and unchanged:
                 self.session.dirty = False
                 self.window.mark_saved()
             else:
                 self.window.cancel_pending_close()
-            if live:
+            if not unchanged:
+                message = '已导出选择路径前的会议快照，后续变化未写入，请再次保存。'
+            elif live:
                 message = '已导出实时快照；后续内容不会自动写入，请在会议结束后再次导出。'
             elif emergency:
                 message = '已导出应急字幕；未定稿内容已标记。'
             else:
                 message = '已保存会议记录' if kind == 'markdown' else '已导出定稿 SRT；完整记录请另存 Markdown。'
             self.window.set_status(message)
-            return True
+            return unchanged
         except ValueError as exc:
             self.window.cancel_pending_close()
             self.window.set_status(str(exc))
@@ -929,6 +1123,8 @@ class Controller(QObject):
             QMessageBox.warning(self.window, '保存失败', '请检查目标文件夹权限或可用空间。')
 
     def shutdown(self):
+        if briefing := getattr(self, 'briefing', None):
+            briefing.close()
         self._closing = True
         self.timer.stop()
         self.retry_timer.stop()

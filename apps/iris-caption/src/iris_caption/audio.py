@@ -368,6 +368,7 @@ def _capture_scheduled(config, events, commands, segmenter, sd, scheduler, speak
     resampler = StreamingResampler(rate)
     block_samples = max(1, round(rate * .04))
     capture = CaptureBuffer(config.get("audio_queue_blocks", 100), block_samples)
+    _emit(events, _event(config, 'status', 'Opening microphone', state='loading', phase='microphone'))
     with sd.InputStream(samplerate=rate, channels=1, dtype="float32",
                         blocksize=block_samples, device=device,
                         callback=capture.callback) as stream:
@@ -398,7 +399,7 @@ def _capture_scheduled(config, events, commands, segmenter, sd, scheduler, speak
                     if speakers:
                         speakers.acknowledge_cut(segmenter.position)
                     scheduler.submit(windows)
-                    scheduler.drain()
+                    scheduler.drain(timeout=60.0)
                     if speakers:
                         speakers.suspend(timeout=2.0)
                     paused = True

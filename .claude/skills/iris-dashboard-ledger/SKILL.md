@@ -46,6 +46,10 @@ python3 scripts/run_cli.py dashboard-add --url '<链接>' --assume-yes --pretty
 python3 scripts/run_cli.py dashboard-fill --dash-id '<id>' --aliases '原别名,新别名' --domain '业务域' --dry-run
 python3 scripts/run_cli.py dashboard-list --needs-attention --pretty
 python3 scripts/run_cli.py dashboard-check --dash-id '<id>' --pretty
+# 问“哪些能更新”：逐板对比台账与在线业务日期；不写盘，不取历史快照替代
+python3 scripts/run_cli.py dashboard-check --deep --freshness --pretty
+# 区分常驻服务在运行与指定看板就绪
+python3 scripts/run_cli.py browser-status --probe '<获批 URL>' --pretty
 python3 scripts/run_cli.py dashboard-overview --pretty
 python3 scripts/run_cli.py dashboard-archive --dash-id '<id>' --dry-run
 ```
@@ -55,5 +59,7 @@ python3 scripts/run_cli.py dashboard-archive --dash-id '<id>' --dry-run
 ## 浏览器和权限
 
 列清单和手动登记不需要登录。自动预填/取数需要可选 `browser` 依赖、系统 Chrome 和**用户批准的确切 HTTPS 主机**。运行环境可配置 `IRIS_DASHBOARD_ALLOWED_HOSTS`（含页面所需受信资源）、`IRIS_DASHBOARD_LOGIN_HOSTS`（登录所需主机）、`IRIS_DASHBOARD_AUTH_HOSTS`（设备授权主机）；不将真实配置写入本 skill。不扩大允许范围或借用个人默认浏览器配置来解决报错。`browser-login --url '<已批准看板>'` 在终端由用户操作；不代点 OAuth 授权，不转发设备码、Cookie、二维码或原始页面。
+
+读多个看板时，优先复用人工启动的常驻浏览器：`browser-serve --url '<已批准看板>'` 启动，`browser-status` 查询是否运行，`browser-stop` 停止。Iris 不设置自动过期；如果平台要求重新认证，请用户在同一个专用窗口处理，不擅自重启或开第二个会话。
 
 不能获取页面时区分未授权、需登录、页面变化与网络错误。维护只动台账，不修改远端看板。涉及已有手写内容或导出/分享时必须另获明确授权。所有命令的返回以实际 `mode`、`action`、`problems` 和退出码为准，不把预览或部分成功报成完成。

@@ -55,6 +55,8 @@ def render_markdown(session: Session, *, live_snapshot: bool = False) -> str:
                 lines += ['**人工修订（仍未定稿）**', '', segment.corrected, '']
         else:
             lines += ['**原文**', '', segment.raw, '']
+            if segment.status == 'correction_review':
+                lines += ['*关键改动仍待人工确认，未采用候选。*', '']
             if segment.status in {'corrected', 'manual'}:
                 lines += ['**校正**', '', segment.corrected, '']
             else:

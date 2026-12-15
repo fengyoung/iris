@@ -162,6 +162,66 @@ def test_redirect_to_unapproved_host_gets_zero_requests(tmp_path: Path) -> None:
     b_srv.shutdown()
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resident_reads_two_boards_after_one_browser_login(tmp_path):
+    from iris.dashboards import server as srv
+
+    _skip_guard()
+    crt, key = _cert(tmp_path)
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path == "/login":
+                self.send_response(200)
+                self.send_header("Set-Cookie", "demo=yes; Secure; HttpOnly; Path=/")
+                body = b"Logged in"
+            elif self.headers.get("Cookie") == "demo=yes":
+                self.send_response(200)
+                body = f"<table><tr><th>Metric</th></tr><tr><td>{self.path}</td></tr></table>".encode()
+            else:
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                body = b""
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    site = _serve(Site, crt, key)
+    port = site.server_address[1]
+    origin = f"https://127.0.0.1:{port}"
+    policy = br.Policy(access=frozenset({"127.0.0.1"}), allow_ports=frozenset({port}))
+    proxy = br.AllowlistProxy(policy, br.PURPOSE_LOGIN)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    try:
+        async with br._require_playwright()() as pw:
+            context = await br._launch(pw, tmp_path / "resident", headed=False, policy=policy,
+                                       ignore_https_errors=True, proxy_port=proxy.address_port)
+            try:
+                anchor = context.pages[0]
+                await anchor.goto(origin + "/login")
+                service = srv._Service(context, policy, False, asyncio.Event())
+                results = await asyncio.gather(*(
+                    service.capture({"url": origin + path, "wait_ms": 0, "clicks": [], "timeout_s": 10})
+                    for path in ("/board-a", "/board-b")
+                ))
+                assert all(result.ok for result in results)
+                assert [result.tables[0][1][0] for result in results] == ["/board-a", "/board-b"]
+                assert context.pages == [anchor]
+            finally:
+                await context.close()
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join(timeout=2)
+        site.shutdown()
+        site.server_close()
+
+
 @pytest.mark.unit
 def test_control_chars_and_bad_ports_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(br.ENV_ACCESS_HOSTS, "dash.example.test")

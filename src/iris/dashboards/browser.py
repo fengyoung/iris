@@ -27,7 +27,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 from iris.core.exceptions import IrisRuntimeError
@@ -41,6 +41,10 @@ ENV_ACCESS_HOSTS = "IRIS_DASHBOARD_ALLOWED_HOSTS"
 ENV_LOGIN_HOSTS = "IRIS_DASHBOARD_LOGIN_HOSTS"
 ENV_AUTH_HOSTS = "IRIS_DASHBOARD_AUTH_HOSTS"
 ENV_LOGIN_URLS = "IRIS_DASHBOARD_LOGIN_URLS"
+#: 浏览器通道：chrome（系统 Chrome）/ chromium（Playwright 自带）/ msedge 等
+ENV_BROWSER_CHANNEL = "IRIS_DASHBOARD_BROWSER_CHANNEL"
+#: 自定义浏览器可执行文件（例如套了 Iris 图标的独立 Chromium）
+ENV_BROWSER_EXECUTABLE = "IRIS_DASHBOARD_BROWSER_EXECUTABLE"
 
 PURPOSE_ACCESS = "access"
 PURPOSE_LOGIN = "login"
@@ -353,11 +357,11 @@ def browser_args(policy: Policy | None = None) -> list[str]:
     return network_args(policy or load_policy())
 
 
-def is_login_wall(url: str, text: str = "") -> bool:
+def is_login_wall(url: str, text: str = "", *, policy: Policy | None = None) -> bool:
     """三重信号：配置的登录主机 → 通用路径特征 → 页面文案特征。"""
     parts = urlsplit(url or "")
     host = (parts.hostname or "").lower()
-    policy = load_policy()
+    policy = policy or load_policy()
     if host and policy.allows_host(host, PURPOSE_LOGIN) and not policy.allows_host(
         host, PURPOSE_ACCESS
     ):
@@ -366,6 +370,9 @@ def is_login_wall(url: str, text: str = "") -> bool:
     if any(hint in path for hint in _LOGIN_PATH_HINTS):
         return True
     lowered = (text or "").lower()
+    # Some SPAs render their anonymous landing shell at the share URL itself.
+    if len(lowered.strip()) < 120 and any(line.strip() == "登录" for line in lowered.splitlines()):
+        return True
     return any(hint in lowered for hint in _LOGIN_TEXT_HINTS)
 
 
@@ -519,7 +526,7 @@ async def _collect(page: Any, policy: Policy) -> PageCapture:
     except Exception:  # noqa: BLE001
         pass
     captured = PageCapture(url=page.url, title=title, frames=frames)
-    captured.login_wall = is_login_wall(page.url, captured.text[:2000])
+    captured.login_wall = is_login_wall(page.url, captured.text[:2000], policy=policy)
     return captured
 
 
@@ -539,14 +546,73 @@ async def _apply_clicks(page: Any, clicks: list[str], policy: Policy) -> None:
     """只在页面已通过 origin 校验且不在登录墙时才点击。"""
     if not clicks or not policy.allows_url(page.url, PURPOSE_ACCESS):
         return
-    if is_login_wall(page.url, ""):
+    if is_login_wall(page.url, policy=policy):
         return
+    # Check identity again after every await that can navigate between labels.
+    origin = urlsplit(page.url)
     for label in clicks:
+        if (not policy.allows_url(page.url, PURPOSE_ACCESS) or is_login_wall(page.url, policy=policy)
+                or urlsplit(page.url).netloc != origin.netloc):
+            break
         try:
             await page.get_by_text(label, exact=True).first.click(timeout=6_000)
             await page.wait_for_timeout(2_500)
         except Exception:  # noqa: BLE001
             continue
+
+
+_PENDING_LINES = frozenset({"正在打开分享", "正在准备预览内容", "加载中", "加载中…", "加载中..."})
+_KNOWN_ERRORS = frozenset({"origin_not_allowed", "client_origin_not_allowed", "origin_not_allowed_after_redirect",
+                           "network_error", "timeout", "no_evidence", "preview_pending", "permission_denied",
+                           "redirect_mismatch", "server_unavailable", "lock_unavailable", "server_capture_failed"})
+
+
+def capture_state(captured: Any) -> str:
+    """Classify without releasing raw page contents or exception strings."""
+    if getattr(captured, "login_wall", False):
+        return "login_required"
+    error = getattr(captured, "error", "") or ""
+    if error:
+        code = error.partition(":")[0].split()[0]
+        return code if code in _KNOWN_ERRORS else "network_error"
+    text = (getattr(captured, "text", "") or "").strip()
+    lines = {line.strip() for line in text.splitlines() if line.strip()}
+    if lines and lines <= _PENDING_LINES:
+        return "preview_pending"
+    if any(line.lower() in {"403 forbidden", "无权限", "暂无访问权限", "无访问权限"} for line in lines):
+        return "permission_denied"
+    tables = getattr(captured, "tables", [])
+    if any(any(any(str(v).strip() for v in row) for row in table[1:]) for table in tables):
+        return "ready"
+    if tables:  # headers alone are not evidence
+        return "no_evidence"
+    return "ready" if len(text) >= 80 else "no_evidence"
+
+
+async def _read_ready(page: Any, url: str, policy: Policy, wait_ms: int) -> PageCapture:
+    # Poll the same navigation, never restart the SPA just to wait for its table.
+    for attempt in range(9):
+        if is_login_wall(page.url, policy=policy):
+            return PageCapture(url=redact_url(page.url), login_wall=True)
+        if not policy.allows_url(page.url, PURPOSE_ACCESS):
+            return PageCapture(url=redact_url(page.url), error="origin_not_allowed_after_redirect")
+        cap = await _collect(page, policy)
+        if cap.login_wall:
+            return PageCapture(url=redact_url(cap.url), login_wall=True)
+        if not policy.allows_url(cap.url, PURPOSE_ACCESS):
+            return PageCapture(url=redact_url(cap.url), error="origin_not_allowed_after_redirect")
+        requested, final = urlsplit(url), urlsplit(cap.url)
+        if requested.path.startswith("/drive/shares/") and (
+            requested.netloc != final.netloc or requested.path.rstrip("/") != final.path.rstrip("/")
+        ):
+            return PageCapture(url=redact_url(cap.url), error="redirect_mismatch")
+        state = capture_state(cap)
+        if state == "ready":
+            return cap
+        if state not in {"no_evidence", "preview_pending"} or wait_ms == 0 or attempt == 8:
+            return PageCapture(url=redact_url(cap.url), error=f"{state}: 未取得有效看板内容")
+        await page.wait_for_timeout(1250)
+    raise AssertionError("unreachable")
 
 
 async def _capture_page(
@@ -572,14 +638,9 @@ async def _capture_page(
         await page.wait_for_timeout(min(wait_ms, 15_000))
         await _apply_clicks(page, clicks, policy)
 
-    captured = await _collect(page, policy)
-    if not nav_error and not policy.allows_url(captured.url, PURPOSE_ACCESS):
-        nav_error = (
-            "origin_not_allowed_after_redirect: "
-            f"{redact_url(captured.url)}"
-        )
-    captured.error = nav_error
-    return captured
+    if nav_error:
+        return PageCapture(url=redact_url(url), error=f"network_error: {nav_error}")
+    return await _read_ready(page, url, policy, wait_ms)
 
 
 async def _install_ws_blocker(context: Any) -> None:
@@ -602,12 +663,20 @@ async def _launch(
     policy: Policy,
     ignore_https_errors: bool = False,
     proxy_port: int | None = None,
+    native_viewport: bool = False,
 ) -> Any:
+    channel = (os.environ.get(ENV_BROWSER_CHANNEL, "chrome") or "chrome").strip()
+    executable = (os.environ.get(ENV_BROWSER_EXECUTABLE, "") or "").strip()
+    if executable and not Path(executable).exists():
+        raise BrowserError("配置的浏览器可执行文件不存在")
     return await pw.chromium.launch_persistent_context(
         str(ensure_profile_dir(profile)),
-        channel="chrome",
+        executable_path=executable or None,
+        channel=None if executable or channel.lower() in {"chromium", "bundled", "none"} else channel,
         headless=not headed,
-        viewport={"width": 1600, "height": 1000},
+        viewport=None if native_viewport else {"width": 1600, "height": 1000},
+        no_viewport=native_viewport,
+        chromium_sandbox=True,
         args=network_args(policy, proxy_port=proxy_port),
         service_workers="block",
         ignore_https_errors=ignore_https_errors,
@@ -664,7 +733,14 @@ def capture(
     try:
         ensure_allowed_url(url, PURPOSE_ACCESS, policy)
     except OriginNotAllowed as exc:
-        return PageCapture(url=redact_url(url), error=f"origin_not_allowed: {exc}")
+        return PageCapture(url=redact_url(url), error=f"client_origin_not_allowed: {exc}")
+
+    # Prefer the existing context without assuming where the platform stores authentication.
+    from iris.dashboards import server as _server
+
+    reused = _server.capture_via_server(url, wait_ms=wait_ms, clicks=clicks, timeout_s=timeout_s) if profile is None else None
+    if reused is not None:
+        return reused
 
     started = time.monotonic()
     budget = single_run_budget(lock_timeout, timeout_s)
@@ -708,8 +784,9 @@ def capture(
         )
 
 
-def probe(url: str, *, headed: bool = False) -> PageCapture:
-    return capture(url, wait_ms=4_000, headed=headed, timeout_s=DEFAULT_TIMEOUT_S)
+def probe(url: str, *, headed: bool = False, wait_ms: int = 4_000) -> PageCapture:
+    """Readiness probe; callers comparing business dates need a longer wait_ms."""
+    return capture(url, wait_ms=wait_ms, headed=headed, timeout_s=DEFAULT_TIMEOUT_S)
 
 
 async def _run_login(
@@ -718,7 +795,6 @@ async def _run_login(
     timeout_s: float,
     interval_s: float,
     profile: Path,
-    on_code: Callable[[str, str], None] | None,
     policy: Policy,
 ) -> PageCapture:
     async_playwright = _require_playwright()
@@ -738,18 +814,12 @@ async def _run_login(
                 await page.goto(url, wait_until="commit", timeout=45_000)
             except Exception:  # noqa: BLE001
                 pass
-            reported = ""
             while time.monotonic() < deadline:
                 await page.wait_for_timeout(int(interval_s * 1000))
                 captured = await _collect(page, policy)
-                code, link = "", ""
-                if policy.allows_url(page.url, PURPOSE_LOGIN) and captured.login_wall:
-                    login_hint = await page.evaluate("() => document.body?.innerText.slice(0, 4096) || ''")
-                    code, link = device_code_from_text(login_hint)
-                if code and code != reported and on_code is not None:
-                    on_code(code, link)
-                    reported = code
-                if login_settled(captured.url, captured.text, len(captured.tables)):
+                if (policy.allows_url(captured.url, PURPOSE_ACCESS)
+                        and capture_state(captured) == "ready"
+                        and login_settled(captured.url, captured.text, len(captured.tables))):
                     captured.error = ""
                     return captured
             captured = await _collect(page, policy)
@@ -770,7 +840,6 @@ def wait_for_login(
     timeout_s: float = LOGIN_TIMEOUT_S,
     interval_s: float = 2.0,
     profile: Path | None = None,
-    on_code: Callable[[str, str], None] | None = None,
     lock_timeout: float = 10.0,
 ) -> PageCapture:
     """打开有头窗口并真正等待用户完成扫码 / 设备授权（不代替用户授权）。"""
@@ -788,7 +857,6 @@ def wait_for_login(
                     timeout_s=timeout_s,
                     interval_s=interval_s,
                     profile=profile or DEFAULT_PROFILE,
-                    on_code=on_code,
                     policy=policy,
                 )
             )

@@ -32,6 +32,8 @@ class Segment:
     recognition_start_ms: int | None = None
     recognition_end_ms: int | None = None
 
+    correction_candidate: str = ""
+    correction_risks: tuple[str, ...] = ()
     overlap_detected: bool = False
 
     @property
@@ -245,17 +247,37 @@ class Session:
                 or segment.revision != event.get('revision')):
             return None
         if event.get("type") == "correction":
-            segment.corrected = str(event.get("corrected_text", ""))
+            from .correction import semantic_risks
+            proposed = str(event.get("corrected_text", ""))
+            risks = semantic_risks(segment.raw, proposed)
+            if risks:
+                segment.correction_candidate = proposed
+                segment.correction_risks = risks
+                segment.status = 'correction_review'
+                self.dirty = True
+                return segment
+            segment.corrected = proposed
             segment.status = "corrected"
         else:
             segment.status = "retry"
         self.dirty = True
         return segment
 
+    def resolve_candidate(self, sid: str, revision: int, accept: bool) -> Segment | None:
+        segment = self.segments.get(sid)
+        if (not segment or segment.status != 'correction_review' or segment.revision != revision
+                or not segment.correction_candidate):
+            return None
+        return self.edit(sid, segment.correction_candidate if accept else segment.raw)
+
     def edit(self, sid: str, text: str) -> Segment:
         segment = self.segments[sid]
         if segment.status == "partial":
             raise ValueError("句段定稿后才能编辑校正结果")
+        if not text.strip():
+            raise ValueError('校正内容不能为空；如需保留原文，请复制原文后保存。')
+        segment.correction_candidate = ''
+        segment.correction_risks = ()
         segment.corrected = text
         segment.manual = True
         segment.revision += 1

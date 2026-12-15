@@ -42,22 +42,45 @@ class MatchHit:
         return "low"
 
 
+def normalize_question(question: str) -> str:
+    """文字归一，不替换指标：相似名可能对应完全不同的分母。"""
+    return (question or "").casefold()
+
+
+def named_record(question: str, record: DashboardRecord) -> bool:
+    text = normalize_question(question)
+    return any(_contains(text, n) for n in [record.name, *record.aliases])
+
+
+def metric_hits(question: str, record: DashboardRecord) -> list[str]:
+    """板内指标及其显式别名；较长指标优先，不把不一致流出率拆成多个指标。"""
+    text = normalize_question(question)
+    mapping = {name: name for name in record.metrics if name}
+    mapping.update({a: m for a, m in getattr(record, "metric_aliases", {}).items()
+                    if a and m in record.metrics})
+    found = []
+    for term in sorted(mapping, key=len, reverse=True):
+        if _contains(text, term):
+            found.append(mapping[term])
+            text = text.replace(term.casefold(), " ")
+    return list(dict.fromkeys(found))
+
+
 def _contains(text: str, needle: str) -> bool:
     return bool(needle) and needle.casefold() in text
 
 
 def score_record(question: str, record: DashboardRecord) -> MatchHit:
     """按「指标 > 对象/别名 > 名称 > 分段词/维度」加权打分。"""
-    haystack = (question or "").casefold()
+    haystack = normalize_question(question)
     hit = MatchHit(record=record)
     if not haystack:
         return hit
 
-    for metric in record.metrics:
-        if _contains(haystack, metric):
-            hit.score += METRIC_WEIGHT
-            hit.evidence += 1
-            hit.reasons.append(f"指标:{metric}")
+    for metric in metric_hits(question, record):
+        hit.score += METRIC_WEIGHT
+        hit.evidence += 1
+        hit.reasons.append(f"指标:{metric}")
     for alias in record.aliases:
         if _contains(haystack, alias):
             hit.score += ALIAS_WEIGHT
@@ -69,7 +92,8 @@ def score_record(question: str, record: DashboardRecord) -> MatchHit:
             hit.evidence += 1
             hit.reasons.append(f"对象:{obj}")
     if _contains(haystack, record.name):
-        hit.score += NAME_WEIGHT
+        hit.score += max(NAME_WEIGHT, MEDIUM_SCORE)
+        hit.evidence += 1
         hit.reasons.append("名称全匹配")
     for token in _NAME_SPLIT.split(record.name):
         if len(token) >= 2 and _contains(haystack, token):
@@ -105,5 +129,4 @@ def match(
 
 def is_primary(record: DashboardRecord, question: str) -> bool:
     """问题是否命中该看板声明的权威指标。"""
-    haystack = (question or "").casefold()
-    return any(_contains(haystack, metric) for metric in record.primary_metrics)
+    return bool(set(metric_hits(question, record)) & set(record.primary_metrics))

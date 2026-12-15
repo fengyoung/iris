@@ -24,10 +24,19 @@ def _read_settings_file(filename: str, version: int) -> dict:
                         lambda value: {**value, "schema_version": version}, lambda value: None)
 
 
+def _correction_privacy(value: dict) -> dict:
+    """Outbound optional content is opt-in; a missing legacy key stays disabled."""
+    return {
+        'correction_include_context': value.get('correction_include_context') is True,
+        'correction_include_references': value.get('correction_include_references') is True,
+        'correction_include_background': value.get('correction_include_background') is True,
+    }
+
+
 def read_settings() -> dict:
     with FileLock(data_dir() / '.settings.lock'):
         value = _read_settings_file("settings.json", SETTINGS_SCHEMA_VERSION)
-    return {**value, **_speaker_settings(value)}
+    return {**value, **_speaker_settings(value), **_correction_privacy(value)}
 
 
 def _speaker_settings(value: dict) -> dict:
@@ -127,7 +136,8 @@ def save_settings(settings: dict) -> None:
         current = _read_settings_file("settings.json", SETTINGS_SCHEMA_VERSION)
         current.update(allowed)
         current.update(_speaker_settings({**current, **{key: settings[key] for key in
-                       ('speakers_enabled', 'speaker_model_path') if key in settings}}))
+                       ('speakers_enabled', 'speaker_model_path', 'correction_include_context',
+                         'correction_include_references', 'correction_include_background') if key in settings}}))
         atomic_write_json(data_dir() / "settings.json", current)
 
 

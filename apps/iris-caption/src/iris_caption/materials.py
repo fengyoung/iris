@@ -9,7 +9,7 @@ quarantined until the caller verifies permission and supplies refreshed text.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 import math
 from pathlib import Path
@@ -68,6 +68,18 @@ class _Document:
     source: str
     source_url: str | None
     verified: bool = True
+    revision: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class BriefingChoice:
+    """Opaque selection handle. No cached content or remote URL in the chooser."""
+    id: str
+    name: str
+    chars: int
+    remote: bool
+    available: bool
+    revision: str
 
 
 class MaterialIndex:
@@ -81,6 +93,7 @@ class MaterialIndex:
         self._lock = RLock()
         self._model_lock = RLock()
         self._documents: dict[str, _Document] = {}
+        self._retrieval_snapshot = False
         self._vectors: dict[tuple[str, int, str], tuple[float, ...]] = {}
         self._model: Any = None
         self.semantic_available = False
@@ -136,6 +149,7 @@ class MaterialIndex:
         Capture at enqueue time and retain this snapshot for retries.
         """
         captured = MaterialIndex()
+        captured._retrieval_snapshot = True
         captured._documents = self._documents.copy()
         captured._vectors = self._vectors
         captured._model = self._model
@@ -255,6 +269,42 @@ class MaterialIndex:
                  "retrievable": doc.verified,
                  "requires_verification": not doc.verified}
                 for doc in self._documents.values()]
+
+    @_synchronized
+    def briefing_choices(self) -> tuple[BriefingChoice, ...]:
+        """List current live material metadata; historical retrieval snapshots aren't eligible."""
+        if self._retrieval_snapshot:
+            return ()
+        return tuple(BriefingChoice(doc.id, doc.name, len(doc.text),
+                                    _restricted(doc.source, doc.source_url), doc.verified,
+                                    doc.revision) for doc in self._documents.values())
+
+    @_synchronized
+    def resolve_briefing_choice(self, choice: BriefingChoice) -> tuple[str, str, str | None] | None:
+        """Read-time revalidation. Never grant, persist, or reuse remote privileges.
+
+        A verified remote document is a link candidate, not an authorization token:
+        fetch it again under the user's currently authorized identity. Quarantined,
+        replaced, removed and unsupported remote sources cannot export any content.
+        """
+        if self._retrieval_snapshot or not isinstance(choice, BriefingChoice):
+            return None
+        doc = self._documents.get(choice.id)
+        if not doc or not doc.verified or doc.revision != choice.revision:
+            return None
+        if not _restricted(doc.source, doc.source_url):
+            return doc.name, doc.text, None
+        if not doc.source_url:
+            return None
+        from urllib.parse import urlsplit
+        from .feishu import FeishuClient
+        try:
+            kind, token = FeishuClient.parse_document_url(doc.source_url)
+            host = urlsplit(doc.source_url).hostname
+        except ValueError:
+            return None
+        # Drop query/fragment rather than passing share tracking arguments on.
+        return doc.name, '', f'https://{host}/{kind}/{token}'
 
     def _embedding(self, text: str) -> list[float]:
         with self._model_lock:

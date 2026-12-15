@@ -79,7 +79,7 @@ def test_default_deny_when_nothing_configured() -> None:
     with pytest.raises(br.OriginNotAllowed):
         br.ensure_allowed_url("https://dash.example.test/app")
     assert br.capture("https://dash.example.test/app").error.startswith(
-        "origin_not_allowed"
+        "client_origin_not_allowed"
     )
 
 
@@ -168,14 +168,15 @@ def test_redact_url_keeps_only_host() -> None:
 
 
 @pytest.mark.unit
-def test_errors_do_not_leak_full_url(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_errors_do_not_leak_full_url(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv(br.ENV_ACCESS_HOSTS, ACCESS)
+    monkeypatch.setattr(br, "_browser_lock", lambda: tmp_path / "browser")
 
     def _boom(*_a, **_k):
         raise RuntimeError("goto https://dash.example.test/app?token=secret failed")
 
     monkeypatch.setattr(br, "_run", _boom)
-    captured = br.capture("https://dash.example.test/app?token=secret")
+    captured = br.capture("https://dash.example.test/app?token=secret", profile=tmp_path / "profile")
     assert "token=secret" not in captured.error
     assert "dash.example.test" in captured.error
     assert "token=secret" not in captured.summary()["url"]
@@ -409,13 +410,9 @@ def test_probe_error_page_not_ingested(monkeypatch: pytest.MonkeyPatch) -> None:
         error="timeout after 20s",
     )
     monkeypatch.setattr(enroll, "probe", lambda *a, **k: bad)
-    platform, prefill = _dashboards._probe_and_build(
-        "https://dash.example.test/app/app_1"
-    )
-    assert platform == "miaoda"  # 保留已识别平台
-    assert prefill.record.platform == "miaoda"
-    assert prefill.record.access_adapter == "manual"
-    assert "SECRET" not in prefill.record.sections["这个看板能回答什么"]
+    with pytest.raises(RuntimeError, match="timeout") as failure:
+        _dashboards._probe_and_build(bad.url)
+    assert "SECRET" not in str(failure.value)
 
 
 @pytest.mark.unit
@@ -429,12 +426,8 @@ def test_probe_login_wall_not_ingested(monkeypatch: pytest.MonkeyPatch) -> None:
         login_wall=True,
     )
     monkeypatch.setattr(enroll, "probe", lambda *a, **k: wall)
-    platform, prefill = _dashboards._probe_and_build(
-        "https://dash.example.test/app/app_1"
-    )
-    assert platform == "miaoda"
-    assert prefill.record.metrics == []
-    assert prefill.record.access_adapter == "manual"
+    with pytest.raises(RuntimeError, match="login_required"):
+        _dashboards._probe_and_build(wall.url)
 
 
 # ── 用途隔离与总预算 ───────────────────────────────────────
@@ -458,3 +451,27 @@ def test_proxy_access_cannot_reach_login_or_device(monkeypatch: pytest.MonkeyPat
 def test_single_run_budget_is_capped() -> None:
     assert br.single_run_budget(45, 20) == 65
     assert br.single_run_budget(1000, 1000) == br.MAX_TOTAL_BUDGET_S
+
+
+@pytest.mark.unit
+def test_empty_redirected_page_is_not_treated_as_prefill(monkeypatch) -> None:
+    """登录态失效跳到公开首页时：标题正常但无正文/表格/画布，必须拒绝预填。"""
+    from iris.app.cli._handlers import _dashboards
+
+    empty = br.PageCapture(
+        url="https://dash.example.test", title="占位首页", frames=[]
+    )
+    assert not enroll.has_meaningful_content(empty)
+    monkeypatch.setenv(br.ENV_ACCESS_HOSTS, ACCESS)
+    monkeypatch.setattr(enroll, "probe", lambda *a, **k: empty)
+    with pytest.raises(RuntimeError, match="browser-login"):
+        _dashboards._probe_and_build("https://dash.example.test/app/app_123")
+
+    has_table = br.PageCapture(
+        url="https://dash.example.test/app/app_123",
+        title="真看板",
+        frames=[br.FrameCapture(index=0, url="", tables=[[["指标", "值"]]], canvases=0)],
+    )
+    assert not enroll.has_meaningful_content(has_table)  # header only
+    has_table.frames[0].tables[0].append(["合成指标", "9"])
+    assert enroll.has_meaningful_content(has_table)

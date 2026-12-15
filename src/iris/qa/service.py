@@ -156,9 +156,11 @@ class QAService:
             from iris.dashboards.answer import build as build_dashboard_answer
 
             return build_dashboard_answer(question, blocks, self._config, mode=mode)
-        except Exception:  # noqa: BLE001 - 台账链路故障时 fail closed：
-            # 返回 None 后，调用方会把台账块整块剔除，不会退化为「用口径当通用知识」
-            return None
+        except Exception:  # noqa: BLE001 - never send a dashboard pipeline failure to generic RAG
+            from iris.dashboards.answer import DashboardAnswer
+
+            return DashboardAnswer("台账问答未能完成，未查询其他来源；请核查看板状态后重试。",
+                                   {"mode": "registry_unavailable", "fetched": False})
 
     def _ask_with_llm(self, question, blocks, total_hits, retrieval_llm, wiki_hits, query_plan, structured):
         packed_context = self._context_packer.pack(blocks, wiki_hits)

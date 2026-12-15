@@ -246,6 +246,7 @@ def test_host_parsing_and_url_hash_are_stable() -> None:
 def test_empty_tables_are_not_cached() -> None:
     store = SessionCache(ttl=300, clock=FakeClock())
     assert store.put(_key(), _snapshot(tables=[])) is False
+    assert not store.put(_key(), _snapshot(tables=[[["示例", "金额"]]]))
     assert store.stats()["size"] == 0
 
 

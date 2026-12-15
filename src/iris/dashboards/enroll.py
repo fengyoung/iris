@@ -14,7 +14,7 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from iris.dashboards.adapters import _data_as_of
-from iris.dashboards.browser import PageCapture, capture
+from iris.dashboards.browser import PageCapture, capture, capture_state
 from iris.dashboards.models import (
     STATUS_DRAFT,
     DashboardRecord,
@@ -307,6 +307,18 @@ def extract_pitfalls(captured: PageCapture, limit: int = 5) -> list[str]:
     return _unique([line for line in hits if 6 <= len(line) <= 160])[:limit]
 
 
+MIN_CONTENT_CHARS = 80
+
+
+def has_meaningful_content(captured: PageCapture) -> bool:
+    """页面是否真的渲染出内容。
+
+    登录态失效时平台常把分享链接重定向到公开首页：标题正常、正文为空、
+    无表格无画布。这种页面不能当作预填依据，否则会写入无指标的假台账。
+    """
+    return capture_state(captured) == "ready"
+
+
 def build_manual_draft(
     url: str,
     note: str = "",
@@ -384,7 +396,7 @@ def build_draft(
         metrics=metrics,
         dimensions=dimensions,
         update_frequency="",
-        data_as_of=_data_as_of(captured.text),
+        data_as_of=_data_as_of(f"{captured.title}\n{captured.text}"),
         access_adapter=_ADAPTER_BY_PLATFORM.get(platform, "manual"),
         access_readable="true" if captured.ok else "false",
         review_needed=["aliases"],

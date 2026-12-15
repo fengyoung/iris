@@ -112,13 +112,26 @@ class FeishuRemote:
 
     def _check_shortcut(self, base: RemoteEntry) -> dict[str, Any]:
         meta = self._wire.call(['wiki', '+node-get', '--node-token', base.node_token, '--space-id', self.space_id])
-        origin_token = _token(meta.get('origin_node_token'))
+        if (meta.get('node_token') != base.node_token or meta.get('space_id') != self.space_id
+                or meta.get('obj_token') != base.obj_token or meta.get('obj_type') != 'docx'
+                or meta.get('node_type') != 'shortcut'):
+            raise RemoteError('快捷方式身份无法核对')
+        self._wire.can_export(base.obj_token)
+        origin_ref = meta.get('origin_node_token')
+        if origin_ref is None or origin_ref == '':
+            # Drive-hosted documents may have no original Wiki node. Use only
+            # the backing Docx already bound to the verified in-scope shortcut.
+            doc = self._wire.document(base.obj_token)
+            title = xml_root(doc['content']).findtext('title') or ''
+            if not title.strip() or _reserved(title):
+                raise RemoteError('快捷方式原文标题不明或受保护')
+            return {'title': title, 'obj_create_time': meta.get('obj_create_time')}
+        origin_token = _token(origin_ref)
         origin = self._wire.call(['wiki', '+node-get', '--node-token', origin_token])
         if (origin.get('node_token') != origin_token or origin.get('obj_token') != base.obj_token
                 or meta.get('obj_token') != base.obj_token or origin.get('obj_type') != 'docx'
                 or origin.get('node_type') != 'origin' or not origin.get('title') or _reserved(origin['title'])):
             raise RemoteError('快捷方式目标身份不明或原文受保护')
-        self._wire.can_export(base.obj_token)
         return origin
 
     def metadata(self, entry: RemoteEntry) -> FeishuMetadata:

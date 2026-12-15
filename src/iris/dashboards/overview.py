@@ -176,6 +176,11 @@ def write_overview(registry: object, bundle: Any = None) -> Path | None:
     with registry_lock():
         # 读也放在锁内：否则并发写入会让索引落后一次更新
         records = load()
+        from iris.dashboards.registry import DashboardRegistryError, Registry
+        if isinstance(registry, Registry) and (
+            registry.unreadable_entries() or registry.symlinked_entries() or registry.duplicate_ids()
+        ):
+            raise DashboardRegistryError("扫描不完整或存在重复 id；保留已有索引，请先运行 dashboard-check")
         stems = stems_fn() if callable(stems_fn) else {}
         content = render_overview(records, stems)
         if target.exists():

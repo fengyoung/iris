@@ -15,7 +15,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "output/ui-benchmark.json"
+OUTPUT = Path(os.environ.get('IRIS_CAPTION_UI_BENCHMARK_OUTPUT', ROOT / 'output/ui-benchmark.json'))
 COUNT = 1440
 STALL_SECONDS = 30
 
@@ -119,6 +119,20 @@ def worker():
     assert exports["markdown_segments"] == exports["srt_segments"] == COUNT
     assert all(exports[k] for k in ("all_raw_strings_in_markdown", "all_raw_strings_in_srt",
                                    "oldest_correction_exported", "final_timestamp_four_hours"))
+    operations = {}
+    for name, operation in [('search', lambda: (window.open_search(), window.search.query.setText('0001'))),
+                            ('jump', lambda: window.locate_segment(old.id)),
+                            ('follow_live', window.follow_live),
+                            ('change_font', lambda: window.font_slider.setValue(23))]:
+        begin = time.perf_counter()
+        operation()
+        drain()
+        operations[name] = (time.perf_counter() - begin) * 1000
+        if name == 'search':
+            assert old.id in window._search_ids
+        elif name == 'jump':
+            assert not window._follow
+        emit('heartbeat', phase=name)
     before_reset = rss()
     window.clear_segments()
     drain()
@@ -152,7 +166,7 @@ def worker():
         "rss_after_reset_bytes": after_reset,
         "rss_max_sampled_bytes": max([baseline, before_reset, after_reset] + [s["rss_bytes"] for s in samples]),
         "rss_measurement": "worker process RSS high-water mark via resource.getrusage; current RSS unavailable because sandbox blocks ps; cannot infer memory release",
-        "max_ui_cards": max_cards, "samples": samples, "export_checks": exports, "reset_checks": reset,
+        "review_operations_ms": operations, "max_ui_cards": max_cards, "samples": samples, "export_checks": exports, "reset_checks": reset,
         "limitations": "Accelerated synthetic workload does not test wall-clock leaks, audio, cloud, or native display performance.",
     })
 

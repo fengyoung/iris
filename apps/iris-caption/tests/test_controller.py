@@ -86,6 +86,7 @@ def test_speaker_failure_keeps_transcription_state(control):
 
 def test_snapshot_finalization_and_bounded_fallback(control):
     c = control
+    c.settings.update(correction_include_references=True, correction_include_background=True)
     identifier = c.index.add_text('material', 'apple original')
     c._schedule(final(c))
     base, snapshot = c._prepare_queue.queue[0]

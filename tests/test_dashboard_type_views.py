@@ -86,7 +86,7 @@ def test_find_by_business_object_without_an_indicator(registry, monkeypatch):
 
 
 def test_explicit_metric_reaches_only_scoped_dashboard(registry, monkeypatch):
-    def fetch(record):
+    def fetch(record, **_):
         assert record.id == "thematic-demo"
         return Snapshot(record.id, record.url, record.name, "synthetic", tables=[[["指标", "识别率"], ["合计", "21%"]]])
 
@@ -138,3 +138,13 @@ def test_typed_routes_keep_privacy_boundaries(registry, monkeypatch, question):
     monkeypatch.setattr(answer, "is_taskpanel_job", lambda: True)
     result = answer.build(question, [], None)
     assert result is not None and result.payload == {"mode": "taskpanel_redacted"}
+
+
+@pytest.mark.unit
+def test_pass_rate_is_not_an_alias_of_api_success_rate() -> None:
+    from iris.dashboards.match import match, normalize_question
+
+    record = _record("接口质量", "synthetic", "routine")
+    record.metrics = ["成功率"]
+    assert normalize_question("审核通过率") == "审核通过率"
+    assert not match("审核通过率是多少", [record])

@@ -51,6 +51,7 @@ COMMANDS = [
     # ── 看板台账 ──
     "dashboard-add", "dashboard-fill", "dashboard-list", "dashboard-check",
     "dashboard-overview", "dashboard-archive", "browser-login",
+    "browser-serve", "browser-stop", "browser-status",
 ]
 
 _DELEGATED_SCRIPTS = {
@@ -299,6 +300,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="build-report 跳过看板台账外发检查（确认无外泄风险后再用）")
     parser.add_argument("--assume-yes", action="store_true", dest="assume_yes",
                         help="dashboard-add 跳过 diff 审查，直接接受预填结果")
+    parser.add_argument("--metric-aliases", default=None, help='dashboard-fill 板内指标映射 JSON：{"别名":"已登记指标"}')
+    parser.add_argument("--freshness", action="store_true", help="dashboard-check --deep 比较在线数据时间与台账，默认只读")
+    parser.add_argument("--probe", default="", metavar="HTTPS_URL", help="browser-status 在常驻窗口探测指定看板（不输出内容）")
+    parser.add_argument("--browser-profile", default="",
+                        help="browser-serve 的 Iris 专用配置目录（不得使用日常浏览器配置）")
+    parser.add_argument("--headless", action="store_true",
+                        help="browser-serve 无头运行（无法扫码，需已有登录态）")
     parser.add_argument("--platform", default="",
                         help="browser-login 平台（miaoda|zloop），未给 --url 时使用")
     return parser

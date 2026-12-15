@@ -105,6 +105,27 @@ def test_named_pdf_preserves_inputs_and_marks_only_unique_evidence(tmp_path, pla
         assert not any(_has_local_highlight(annotated[n], r) for n, r in duplicate_rects)
 
 
+def test_anchor_split_across_two_text_blocks_still_locates_once(tmp_path, plan):
+    resume = tmp_path / "跨块.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((90, 130), "语义路由与分区检索", fontsize=16, fontname="china-s")
+        page.insert_text((90, 160), "共同决定了目标物料能否被召回", fontsize=16, fontname="china-s")
+        pdf.save(resume)
+    anchor = "分区检索共同决定了目标物料"
+    result = _call(tmp_path, resume, plan, [{"qid": "Q1", "anchor": anchor, "focus": "核对链路"}])
+    assert result.returncode == 0, result.stderr
+    with fitz.open(_output(plan)) as annotated:
+        text = "".join(_text(p) for p in annotated)
+        assert "原文定位" in text and "未找到原文" not in text
+        # The anchor spans a line break, so look for the highlight overlay instead of a text hit.
+        marks = [
+            d for p in annotated for d in p.get_drawings()
+            if d.get("fill") and d["rect"].x1 < 580 and d["rect"].width * d["rect"].height > 20
+        ]
+        assert marks
+
+
 def test_image_only_resume_falls_back_without_losing_question(tmp_path, plan):
     resume = _resume(tmp_path, scanned=True)
     before = resume.read_bytes()

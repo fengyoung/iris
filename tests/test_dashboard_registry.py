@@ -267,9 +267,10 @@ def test_match_requires_evidence_not_just_name_tokens() -> None:
     # 名称分词可凑分，但没有指标/别名/对象实词命中时必须拒绝
     record = _record(id="m1", name="经营预算分析看板", metrics=["质检单量"],
                      business_objects=["质检"], aliases=[])
-    hit = score_record("经营预算分析看板怎么样", record)
+    record.name = "经营预算 · 分析看板"
+    hit = score_record("经营预算怎么样", record)
     assert hit.score > 0 and hit.evidence == 0
-    assert match("经营预算分析看板怎么样", [record]) == []
+    assert match("经营预算怎么样", [record]) == []
 
 
 @pytest.mark.unit
@@ -344,10 +345,10 @@ def test_duplicate_kept_as_separate_board_when_user_chooses_new(
         record.name, record.metrics, record.business_objects
     )
     registry.save(record)
-    prefilled = type("P", (), {"record": _record()})()
+    prefilled = type("P", (), {"record": _record(url="https://x.example.test/app/another")})()
 
     outcome = _dashboards._save_draft(
-        registry, prefilled, record.url, assume_yes=False
+        registry, prefilled, prefilled.record.url, assume_yes=False
     )
     assert outcome["action"] == "created"
     assert outcome["id"] != record.id
@@ -609,7 +610,7 @@ def test_unknown_fields_and_sections_survive_save(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     text = path.read_text(encoding="utf-8")
-    text = text.replace("last_verified:", "human_note: 别删我\nlast_verified:")
+    text = text.replace("updated_at:", "human_note: 别删我\nupdated_at:")
     path.write_text(text, encoding="utf-8")
 
     record = registry.resolve("miaoda-app1")
@@ -709,7 +710,7 @@ def test_on_duplicate_new_creates_separate_ledger(tmp_path, monkeypatch) -> None
     _dashboards, registry = _handlers(tmp_path, monkeypatch)
     monkeypatch.setattr(_dashboards, "_is_tty", lambda: False)
     registry.save(_record())
-    fresh = _record(id="miaoda-app1", url="https://x.example.test/app/app1")
+    fresh = _record(id="miaoda-app1", url="https://x.example.test/app/app2")
 
     outcome = _dashboards._save_draft(
         registry, _prefill(fresh), fresh.url, policy="new", commit=True

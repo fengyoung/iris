@@ -792,3 +792,126 @@ def test_unknown_dimension_value_is_clarified_not_widened() -> None:
     )
     facts, reason = ans.select_facts("丙仓的识别率", _record(metrics=["识别率"]), snapshot)
     assert facts == [] and reason == "row_not_found"
+
+
+@pytest.mark.parametrize("question", ["如何提高净收益", "降低成本的方法论是什么？"])
+def test_advice_is_not_a_dashboard_query(monkeypatch, tmp_path, question):
+    _patch_registry(monkeypatch, tmp_path, [_record(metrics=["净收益", "成本"])])
+    monkeypatch.setattr(ans, "fetch", lambda *_: pytest.fail("no network"))
+    assert ans.build(question, [], object()) is None
+
+
+def test_named_or_unknown_board_stays_local_without_fetch(monkeypatch, tmp_path):
+    _patch_registry(monkeypatch, tmp_path, [_record()])
+    svc, calls = _bare_service()
+    monkeypatch.setattr(ans, "fetch", lambda *_: pytest.fail("no network"))
+    hit = svc.ask("示例经营看板链接是什么", mode="llm")
+    assert hit.mode == "dashboard" and _record().url in hit.answer
+    unknown = svc.ask("南区虚构看板链接是什么", mode="llm")
+    assert unknown.mode == "dashboard" and _record().url not in unknown.answer
+    assert svc.ask("示例经营看板有哪些指标").structured['dashboard']['mode'] == 'registry_detail'
+    assert not any(calls.values())
+
+
+def test_scoped_metric_aliases_never_change_denominator(monkeypatch, tmp_path):
+    record = _record(metrics=["接口成功率", "判正常率"])
+    record.metric_aliases = {"过检率": "判正常率"}
+    snap = Snapshot(record.id, record.url, record.name, 'demo', tables=[[
+        ["指标", "值"], ["接口成功率", "99%"], ["判正常率", "86%"], ["非判正常率", "14%"],
+    ]])
+    facts, reason = ans.select_facts('过检率是多少', record, snap)
+    assert not reason and [f.value for f in facts] == ['86%']
+    assert ans.select_facts('通过率是多少', record, snap)[1] == REASON_METRIC_MISSING
+
+
+@pytest.mark.parametrize('query,expected', [
+    ('2041年Q1营收同比', '17%'), ('2041年Q1营收环比', '18%'), ('2041年11月营收同比', '27%'),
+    ('2041年Q2营收同比', None), ('上个月营收同比', '27%'), ('昨天营收同比', None),
+])
+def test_period_and_comparison_are_joint_constraints(query, expected, monkeypatch):
+    from datetime import datetime
+    monkeypatch.setattr(ans, '_now', lambda: datetime(2041, 12, 15))
+    rec = _record(metrics=['营收'])
+    snap = Snapshot(rec.id, rec.url, rec.name, 'demo', tables=[[
+        ['指标', '2041年Q1同比', '2041年Q1环比', '2041年11月同比'], ['营收', '17%', '18%', '27%'],
+    ]])
+    facts, reason = ans.select_facts(query, rec, snap)
+    if expected is None:
+        assert not facts and reason == REASON_PERIOD_MISSING
+    else:
+        assert not reason and [f.value for f in facts] == [expected]
+
+
+def test_comparison_never_substitutes_other_basis():
+    rec = _record(metrics=['营收'])
+    snap = Snapshot(rec.id, rec.url, rec.name, 'demo', tables=[[['指标', '环比'], ['营收', '3%']]])
+    assert ans.select_facts('营收同比', rec, snap) == ([], REASON_COLUMN_MISSING)
+
+
+def test_generic_column_cannot_select_entire_sheet(monkeypatch, tmp_path):
+    _patch_registry(monkeypatch, tmp_path, [_record()])
+    monkeypatch.setattr(ans, 'fetch', lambda *_: pytest.fail('must not fetch'))
+    result = ans.build('示例经营看板预算多少', [], object())
+    assert result and result.payload['unreadable_reason'] == REASON_METRIC_MISSING
+    assert result.payload['clarification'] and not result.payload['evidence']
+
+
+def test_recency_checks_fact_period_and_source_date(monkeypatch):
+    from datetime import datetime
+    from iris.dashboards.adapters import REASON_STALE_PERIOD
+    monkeypatch.setattr(ans, '_now', lambda: datetime(2041, 12, 15))
+    rec = _record(metrics=['营收'])
+    snap = Snapshot(rec.id, rec.url, rec.name, 'demo', tables=[[['指标', '2041年12月', '2030年11月'], ['营收', '17', '21']]], data_as_of='2041-12-14')
+    for question in ('营收最近是多少', '最近的营收是多少'):
+        facts, reason = ans.select_facts(question, rec, snap)
+        assert not reason and [f.value for f in facts] == ['17']
+    snap.data_as_of = '12/15 09:30'  # render time alone is not evidence
+    assert ans.select_facts('最近的营收是多少', rec, snap) == ([], REASON_STALE_PERIOD)
+
+
+def test_window_and_day_are_separate_axes():
+    rec = _record(metrics=['流出率'])
+    snap = Snapshot(rec.id, rec.url, rec.name, 'demo', tables=[[['日期', '7天流出率', '30天流出率'], ['2041-03-14', '3%', '8%']]])
+    facts, reason = ans.select_facts('2041-03-14的7天流出率多少', rec, snap)
+    assert not reason and [f.value for f in facts] == ['3%']
+    assert ans.select_facts('2041-03-15的7天流出率多少', rec, snap)[1] == REASON_PERIOD_MISSING
+
+
+def test_numeric_source_is_selected_value_not_user_target_or_other_row(monkeypatch, tmp_path):
+    _patch_registry(monkeypatch, tmp_path, [_record()])
+    monkeypatch.setattr(ans, 'fetch', lambda *_: _budget_snapshot())
+    result = ans.build('对比目标350，净收益是多少', [], object())
+    assert result and result.payload['fetched'] and result.payload['selected_facts'][0]['value'] == '-1,234'
+    assert not result.payload['offending_numbers']
+    monkeypatch.setattr(ans, 'interpret', lambda *_: '净收益为8,888.8')  # another row's value
+    wrong = ans.build('净收益是多少', [], object(), mode='llm')
+    assert wrong and not wrong.payload['fetched'] and not wrong.payload['evidence']
+
+
+def test_cache_uses_registry_resolved_source_not_environment(monkeypatch, tmp_path):
+    from iris.dashboards import session_cache as sc
+    record = _record()
+    calls = []
+    monkeypatch.setenv(sc.ENV_ENABLE, '1')
+    monkeypatch.setenv(sc.ENV_AUTH_STATE, 'isolated-test-generation')
+    monkeypatch.setattr(sc, 'origin_allowed', lambda *_: True)
+    monkeypatch.setattr(sc, 'CACHE', sc.SessionCache())
+    monkeypatch.setattr(ans, 'fetch', lambda *_: (calls.append(1), _budget_snapshot())[1])
+    for dirname in ('a', 'b', 'b'):
+        _patch_registry(monkeypatch, tmp_path / dirname, [record])
+        assert ans.build('净收益是多少', [], object()).payload['fetched']
+    assert len(calls) == 2
+
+
+def test_explicit_currency_unit_must_match_not_convert_silently():
+    r = _record(metrics=['营收'])
+    snap = _fiction_flat()
+    assert ans.select_facts('营收预算是多少万元', r, snap) == ([], REASON_COLUMN_MISSING)
+    facts, reason = ans.select_facts('营收预算是多少千元', r, snap)
+    assert not reason and [f.value for f in facts] == ['200']
+
+
+def test_unseen_model_does_not_return_all_models():
+    r = _record(metrics=['识别率'])
+    snap = Snapshot(r.id, r.url, r.name, 'demo', tables=[[['机型', '识别率'], ['Pixel 1', '50%'], ['Pixel 2', '60%']]])
+    assert ans.select_facts('Pixel 9 的识别率多少', r, snap) == ([], 'row_not_found')

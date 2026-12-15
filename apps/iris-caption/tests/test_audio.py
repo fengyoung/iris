@@ -297,6 +297,8 @@ def test_simulated_stream_stop_flushes_and_closes():
     events, commands = queue.Queue(), queue.Queue()
     commands.put({"type": "stop"})
     _capture_loop({"session_id": "s"}, events, commands, Adapter(), Segmenter(FixtureVad()), SoundDevice())
+    opening = events.get()
+    assert (opening['state'], opening['phase']) == ('loading', 'microphone')
     assert events.get()["state"] == "recording"
     final = events.get()
     assert (final["type"], final["start_ms"], final["end_ms"], final["reason"]) == ("final", 0, 40, "stop")

@@ -120,6 +120,33 @@ def test_shortcut_resolves_readable_original_but_never_writes_to_it():
     assert all(a[1] != '+update' for a in wire.calls)
 
 
+@pytest.mark.parametrize('origin_ref', [None, ''])
+def test_drive_backed_shortcut_without_wiki_origin_requires_export(origin_ref):
+    wire = MemoryWire()
+    parent = wire.add('A')
+    original = wire.add('Original', xml='<p>内容</p>')
+    alias = wire.add('Alias', parent, kind='shortcut', target=original)
+    wire.nodes[alias]['origin_node_token'] = origin_ref
+    remote = FeishuRemote('123', ['A'], wire=wire)
+
+    entry = next(n for n in remote.scan() if n.node_token == alias)
+    assert entry.kind == 'shortcut'
+    assert remote.metadata(entry).title == 'Original'
+    assert remote.read(entry).markdown.strip() == '内容'
+    with pytest.raises(RemoteError):
+        remote.update(entry, Document('new'))
+
+    wire.export = False
+    wire.calls.clear()
+    entry = next(n for n in remote.scan(known_dirs=['A']) if n.node_token == alias)
+    assert entry.kind == 'unsupported' and '不允许导出' in entry.reason
+    assert not any(a[1] == '+fetch' and entry.obj_token in a for a in wire.calls)
+
+    wire.export = True
+    wire.docs[entry.obj_token]['content'] = '<title>调薪方案</title><p>内容</p>'
+    assert next(n for n in remote.scan() if n.node_token == alias).kind == 'unsupported'
+
+
 def test_recheck_entire_chain_and_reject_existing_sibling_before_create():
     wire = MemoryWire()
     root = wire.add('A')

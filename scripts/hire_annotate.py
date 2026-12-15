@@ -75,18 +75,21 @@ def load_notes(value: str, qs: dict[str, str]) -> list[Note]:
 
 
 def text_blocks(page):
-    """Keep per-character geometry; match whitespace-tolerantly within one block only."""
+    """Per-character geometry, joined across text blocks so a sentence split over
+    two lines still yields one continuous, uniquely locatable stream."""
+    chars, positions = [], []
+    line_no = 0
     for block in page.get_text('rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']:
-        chars, positions = [], []
-        for idx, line in enumerate(block.get('lines', [])):
+        for line in block.get('lines', []):
             for span in line['spans']:
                 for char in span['chars']:
                     for c in char['c']:
                         if not c.isspace():
                             chars.append(c)
-                            positions.append((idx, char['bbox']))
-        if chars:
-            yield ''.join(chars), positions
+                            positions.append((line_no, char['bbox']))
+            line_no += 1
+    if chars:
+        yield ''.join(chars), positions
 
 
 def find_matches(needle, blocks):

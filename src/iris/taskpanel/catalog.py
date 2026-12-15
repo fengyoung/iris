@@ -110,6 +110,9 @@ _META: Dict[str, _Meta] = {
                                blocked=_DASH_BLOCK),
     "browser-login": _Meta("report", "建立/刷新看板浏览器会话", ("url", "platform"),
                            blocked=_DASH_BLOCK),
+    "browser-serve": _Meta("report", "手动启动常驻看板浏览器", blocked=_DASH_BLOCK),
+    "browser-stop": _Meta("report", "手动停止常驻看板浏览器", blocked=_DASH_BLOCK),
+    "browser-status": _Meta("report", "检查常驻看板浏览器是否运行", blocked=_DASH_BLOCK),
     # Wiki
     "discover-wiki": _Meta("wiki", "发现候选 Wiki 主题",
                            ("limit", "incremental", "export_jsonl", "export_review", "export_review_md")),

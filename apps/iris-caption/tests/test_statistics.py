@@ -27,8 +27,11 @@ def test_only_final_raw_and_completed_corrections():
     assert row['raw_chars'] == 12
     assert row['corrected_chars'] == 6
     assert row['finalized_segments'] == 6
-    session.edit('6', '')
-    assert session_snapshot(session)['corrected_chars'] == 3
+    with pytest.raises(ValueError, match='不能为空'):
+        session.edit('6', '')
+    assert session_snapshot(session)['corrected_chars'] == 6
+    session.edit('6', '是')
+    assert session_snapshot(session)['corrected_chars'] == 4
 
 
 def test_idempotent_overwrite_and_edit_recalculation(tmp_path):

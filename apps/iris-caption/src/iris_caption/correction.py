@@ -97,6 +97,27 @@ def validate_output(original: str, value: str) -> str:
     return value
 
 
+# Conservative structural checks, not a semantic verifier. Punctuation-only edits
+# are safe; changes to a clause about ownership/negation/decisions need review.
+RISK_LABELS = {'negation': '否定或限制', 'decision': '决定或承诺', 'responsibility': '责任归属'}
+_RISK_WORDS = {'negation': r'不|没|未|无|否|禁止|拒绝|不能|不得|not\b|never\b',
+               'decision': r'批准|决定|同意|驳回|上线|延期|通过|取消|终止|待定|可行|不可行',
+               'responsibility': r'负责|责任|承担|主导|牵头|主责|经办|审批|接手|交由|负责人'}
+
+
+def semantic_risks(original: str, proposed: str) -> tuple[str, ...]:
+    def signature(text, pattern):
+        clauses = re.split(r'[，,。；;！!？?\n]', text.casefold())
+        return tuple(''.join(ch for ch in clause if ch.isalnum()) for clause in clauses
+                     if re.search(pattern, clause))
+    # Formatting and punctuation do not change lexical content.
+    if ''.join(ch for ch in original.casefold() if ch.isalnum()) == ''.join(
+            ch for ch in proposed.casefold() if ch.isalnum()):
+        return ()
+    return tuple(key for key, pattern in _RISK_WORDS.items()
+                 if signature(original, pattern) != signature(proposed, pattern))
+
+
 class CorrectionService:
     """Single bounded network worker: three latest tasks then oldest ready backlog.
 
